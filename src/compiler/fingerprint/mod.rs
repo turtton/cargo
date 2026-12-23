@@ -2213,8 +2213,7 @@ fn config_hash(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<u
 /// differently would build the same unit directory to different
 /// fingerprints: each rebuilds what the other built, and with fine-grained
 /// locking each waits for the other to exit before it may rebuild a unit
-/// the other holds, so both wait forever (see
-/// [`LockManager::lock_or_reuse`](crate::compiler::locking::LockManager::lock_or_reuse)).
+/// the other holds, so both wait forever.
 pub fn unit_settings_hash(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<u64> {
     let flags = if unit.mode.is_doc() || unit.mode.is_doc_scrape() {
         &unit.rustdocflags

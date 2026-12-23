@@ -2238,3 +2238,48 @@ fn shared_build_script_runs_get_a_unit_per_watched_value() {
         .count();
     assert_eq!(runs, 2);
 }
+
+#[cargo_test]
+fn overridden_build_script_is_reused_by_shared_units() {
+    let host = cargo_test_support::rustc_host();
+    let config = |cfg: &str| {
+        format!(
+            r#"
+                [target.{host}.native]
+                rustc-cfg = ["{cfg}"]
+            "#
+        )
+    };
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.5.0"
+                edition = "2021"
+                links = "native"
+                build = "build.rs"
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"pub fn cfg() -> &'static str { if cfg!(first) { "first" } else { "second" } }"#,
+        )
+        .file("build.rs", "fn main() { panic!(\"overridden\"); }")
+        .file(".cargo/config.toml", &config("first"))
+        .build();
+
+    fork_cargo(&p, "build -v").run();
+    fork_cargo(&p, "build -v")
+        .with_stderr_contains("[FRESH] foo v0.5.0 ([ROOT]/foo)")
+        .run();
+
+    fs::write(p.root().join(".cargo/config.toml"), config("second")).unwrap();
+    fork_cargo(&p, "build -v")
+        .with_stderr_contains("[COMPILING] foo v0.5.0 ([ROOT]/foo)")
+        .run();
+    fork_cargo(&p, "build -v")
+        .with_stderr_contains("[FRESH] foo v0.5.0 ([ROOT]/foo)")
+        .run();
+}

@@ -571,6 +571,11 @@ impl SharedUnits {
     ) -> Option<PreparedReuse> {
         let content = self.content(unit)?;
         if unit.mode.is_run_custom_build() {
+            // An overridden script never runs, so no variant is ever written
+            // for it: the override fingerprint decides, as without sharing.
+            if is_overridden_script(unit) {
+                return None;
+            }
             return Some(PreparedReuse::Script {
                 variant: self.variant_path(id),
                 checkout: self.checkout.clone(),
@@ -608,6 +613,15 @@ impl SharedUnits {
             env_config: Arc::clone(&self.env_config),
         })
     }
+}
+
+/// Whether a `links` override replaces running the build script of `unit`
+/// (see `custom_build::prepare`).
+fn is_overridden_script(unit: &Unit) -> bool {
+    unit.pkg
+        .manifest()
+        .links()
+        .is_some_and(|links| unit.links_overrides.contains_key(links))
 }
 
 /// The root of the Git checkout `ws_root` is in, or `ws_root` itself. A build
