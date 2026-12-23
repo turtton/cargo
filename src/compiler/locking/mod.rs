@@ -66,7 +66,6 @@ impl LockManager {
     /// short deletion interval, never for a GC waiting on a builder unit.
     pub fn prepare_package_gc_locks(&self, build_runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
         if !build_runner.bcx.gctx.cli_unstable().fine_grain_locking
-            || !build_runner.bcx.gctx.cli_unstable().build_dir_new_layout
             || crate::workspace::features::is_fork_defaults_opt_out()
         {
             return Ok(());
@@ -105,9 +104,7 @@ impl LockManager {
         let path = build_runner.files().build_unit_lock(unit);
         let hook = TestHook::new(build_runner, unit, &path);
         let timeout = conflict_timeout(build_runner.bcx.gctx.get_env_os(TIMEOUT_ENV))?;
-        if build_runner.bcx.gctx.cli_unstable().build_dir_new_layout
-            && !crate::workspace::features::is_fork_defaults_opt_out()
-        {
+        if !crate::workspace::features::is_fork_defaults_opt_out() {
             let pkg_dir = path.parent().unwrap().parent().unwrap().to_path_buf();
             let held = self.gc_locks.lock().unwrap().contains_key(&pkg_dir);
             if !held {

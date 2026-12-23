@@ -9,11 +9,11 @@
 //! Note that any flag that take zero values, e.g, `clap::Arg::num_args(0..)`,
 //! may also have the same issue.
 
-use crate::prelude::*;
-
 use cargo_test_support::project;
 use cargo_test_support::registry;
 use cargo_test_support::str;
+
+use crate::prelude::*;
 
 #[cargo_test]
 fn repeated_occurrence_without_a_value() {
@@ -43,7 +43,7 @@ fn repeated_occurrence_without_a_value() {
  = [NOTE] this was previously accepted but will become a hard error in the future
  = [HELP] pass a value to `--package` or remove it
 [CHECKING] foo v0.0.1 ([ROOT]/foo)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -54,7 +54,7 @@ fn repeated_occurrence_without_a_value() {
  |
  = [NOTE] this was previously accepted but will become a hard error in the future
  = [HELP] pass a value to `--bin` or remove it
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -66,7 +66,7 @@ fn repeated_occurrence_without_a_value() {
  = [NOTE] this was previously accepted but will become a hard error in the future
  = [HELP] pass a value to `--example` or remove it
 [CHECKING] foo v0.0.1 ([ROOT]/foo)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -78,7 +78,7 @@ fn repeated_occurrence_without_a_value() {
  = [NOTE] this was previously accepted but will become a hard error in the future
  = [HELP] pass a value to `--test` or remove it
 [CHECKING] foo v0.0.1 ([ROOT]/foo)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -90,7 +90,7 @@ fn repeated_occurrence_without_a_value() {
  = [NOTE] this was previously accepted but will become a hard error in the future
  = [HELP] pass a value to `--bench` or remove it
 [CHECKING] foo v0.0.1 ([ROOT]/foo)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -102,7 +102,7 @@ fn repeated_occurrence_without_a_value() {
  = [NOTE] this was previously accepted but will become a hard error in the future
  = [HELP] pass a value to `--target` or remove it
 [CHECKING] foo v0.0.1 ([ROOT]/foo)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();

@@ -3,12 +3,14 @@
 //! Ideally these should never happen, but I don't think we'll ever be able to
 //! prevent all collisions.
 
-use crate::prelude::*;
-use crate::utils::cross_compile::disabled as cross_compile_disabled;
+use std::env;
+
 use cargo_test_support::registry::Package;
 use cargo_test_support::str;
 use cargo_test_support::{basic_manifest, cross_compile, project};
-use std::env;
+
+use crate::prelude::*;
+use crate::utils::cross_compile::disabled as cross_compile_disabled;
 
 #[cargo_test]
 fn collision_dylib() {
@@ -213,7 +215,7 @@ fn collision_doc_multiple_versions() {
 [CHECKING] bar v2.0.0
 [CHECKING] bar v1.0.0
 [DOCUMENTING] bar v2.0.0
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 [DOCUMENTING] foo v0.1.0 ([ROOT]/foo)
 [GENERATED] [ROOT]/foo/target/doc/foo/index.html
 
@@ -287,7 +289,11 @@ fn collision_doc_host_target_feature_split() {
                 pub fn f() {}
             "#,
         )
-        .file("build.rs", "fn main() {}")
+        .file(
+            "build.rs",
+            "extern crate common_dep as _;
+fn main() {}",
+        )
         .file(
             "pm/Cargo.toml",
             r#"
@@ -400,7 +406,7 @@ From [ROOTURL]/registry
 [RUNNING] `rustc --crate-name pm [..]
 [COMPILING] foo v0.1.0 ([ROOT]/foo)
 [RUNNING] `rustc --crate-name foo [..]
-[FINISHED] `dev` profile [optimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [optimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]]
             .unordered(),
@@ -415,7 +421,7 @@ From [ROOTURL]/registry
 [DOCUMENTING] common v1.0.0
 [DOCUMENTING] pm v0.1.0 ([ROOT]/foo/pm)
 [DOCUMENTING] foo v0.1.0 ([ROOT]/foo)
-[FINISHED] `dev` profile [optimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [optimized + full debuginfo] target(s) in [ELAPSED]s
 [GENERATED] [ROOT]/foo/target/doc/foo/index.html
 
 "#]]
@@ -463,7 +469,7 @@ fn collision_doc_sources() {
 [DOCUMENTING] bar v1.0.0
 [CHECKING] bar v1.0.0
 [DOCUMENTING] foo v0.1.0 ([ROOT]/foo)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 [GENERATED] [ROOT]/foo/target/doc/foo/index.html
 
 "#]]
@@ -517,7 +523,7 @@ fn collision_doc_target() {
 [CHECKING] bar v2.0.0
 [CHECKING] bar v1.0.0
 [DOCUMENTING] foo v0.1.0 ([ROOT]/foo)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 [GENERATED] [ROOT]/foo/target/[ALT_TARGET]/doc/foo/index.html
 
 "#]]
@@ -588,7 +594,7 @@ fn collision_with_root() {
 [CHECKING] abc v1.0.0 ([ROOT]/foo/abc)
 [DOCUMENTING] foo-macro v1.0.0 ([ROOT]/foo/foo-macro)
 [DOCUMENTING] abc v1.0.0 ([ROOT]/foo/abc)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 [GENERATED] [ROOT]/foo/target/doc/abc/index.html and 1 other file
 
 "#]].unordered())

@@ -3,13 +3,14 @@
 
 use std::path::Path;
 
-use crate::prelude::*;
 use cargo_test_support::paths;
 use cargo_test_support::registry::Package;
 use cargo_test_support::str;
 use cargo_test_support::{assert_deps, assert_deps_contains};
 use cargo_test_support::{basic_bin_manifest, basic_manifest, main_file, project, rustc_host};
 use filetime::FileTime;
+
+use crate::prelude::*;
 
 #[cargo_test]
 fn build_dep_info() {
@@ -61,7 +62,7 @@ fn build_dep_info_lib() {
         .build();
 
     p.cargo("build --example=ex").run();
-    assert!(p.example_lib("ex", "lib").with_extension("d").is_file());
+    assert!(!p.example_lib("ex", "lib").with_extension("d").exists());
 }
 
 #[cargo_test]
@@ -85,7 +86,7 @@ fn build_dep_info_rlib() {
         .build();
 
     p.cargo("build --example=ex").run();
-    assert!(p.example_lib("ex", "rlib").with_extension("d").is_file());
+    assert!(!p.example_lib("ex", "rlib").with_extension("d").exists());
 }
 
 #[cargo_test]
@@ -231,10 +232,10 @@ after
 
 #[cargo_test]
 fn no_rewrite_if_no_change() {
-    let p = project().file("src/lib.rs", "").build();
+    let p = project().file("src/main.rs", "fn main() {}").build();
 
     p.cargo("build").run();
-    let dep_info = p.root().join("target/debug/libfoo.d");
+    let dep_info = p.root().join("target/debug/foo.d");
     let metadata1 = dep_info.metadata().unwrap();
     p.cargo("build").run();
     let metadata2 = dep_info.metadata().unwrap();
@@ -396,7 +397,7 @@ fn relative_depinfo_paths_ws() {
         .arg("-Zbinary-dep-depinfo")
         .masquerade_as_nightly_cargo(&["binary-dep-depinfo"])
         .with_stderr_data(str![[r#"
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -539,7 +540,7 @@ fn relative_depinfo_paths_no_ws() {
         .arg("-Zbinary-dep-depinfo")
         .masquerade_as_nightly_cargo(&["binary-dep-depinfo"])
         .with_stderr_data(str![[r#"
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();

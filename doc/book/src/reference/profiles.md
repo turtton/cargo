@@ -69,9 +69,9 @@ The valid options are:
 
 * `0`, `false`, or `"none"`: no debug info at all, default for [`release`](#release)
 * `"line-directives-only"`: line info directives only. For the nvptx* targets this enables [profiling]. For other use cases, `line-tables-only` is the better, more compatible choice.
-* `"line-tables-only"`: line tables only. Generates the minimal amount of debug info for backtraces with filename/line number info, but not anything else, i.e. no variable or function parameter info. Default for [`dev`](#dev).
+* `"line-tables-only"`: line tables only. Generates the minimal amount of debug info for backtraces with filename/line number info, but not anything else, i.e. no variable or function parameter info.
 * `1` or `"limited"`: debug info without type or variable-level information. Generates more detailed module-level info than `line-tables-only`.
-* `2`, `true`, or `"full"`: full debug info, default for [`debug`](#debug-profile)
+* `2`, `true`, or `"full"`: full debug info, default for [`dev`](#dev)
 
 For more information on what each option does see `rustc`'s docs on [debuginfo].
 
@@ -342,10 +342,9 @@ The file is aimed at helping debuggers substitute sanitized paths back to local 
 e.g., via GDB's `set substitute-path` or LLDB's `target.source-map`.
 
 The Rust toolchain provides `rust-gdb` and `rust-lldb` wrappers,
-which can load unremap files automatically.
-This integration is currently unstable and available only in nightly toolchains.
-To enable it,
-set `RUST_GDB_TRIM_PATHS=unstable` or `RUST_LLDB_TRIM_PATHS=unstable` respectively.
+which load unremap files by default.
+To disable this behavior,
+set `RUST_GDB_TRIM_PATHS=0` or `RUST_LLDB_TRIM_PATHS=0`, respectively.
 
 The unremap file name ends with `.trim-paths.json`.
 For example,
@@ -422,7 +421,7 @@ The default settings for the `dev` profile are:
 ```toml
 [profile.dev]
 opt-level = 0
-debug = "line-tables-only"
+debug = true
 split-debuginfo = '...'  # Platform-specific.
 strip = "none"
 debug-assertions = true

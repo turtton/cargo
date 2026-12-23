@@ -2,12 +2,13 @@
 
 use std::path::PathBuf;
 
-use crate::prelude::*;
 use cargo_test_support::basic_bin_manifest;
 use cargo_test_support::cargo_test;
 use cargo_test_support::project;
 use cargo_test_support::registry::Package;
 use snapbox::IntoData;
+
+use crate::prelude::*;
 
 const SBOM_FILE_EXTENSION: &str = ".cargo-sbom.json";
 
@@ -35,7 +36,7 @@ fn warn_without_passing_unstable_flag() {
         .with_stderr_data(cargo_test_support::str![[r#"
 [WARNING] ignoring 'sbom' config, pass `-Zsbom` to enable it
 [COMPILING] foo v0.5.0 ([ROOT]/foo)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 [RUNNING] `target/debug/foo[EXE]`
 None
 
@@ -111,7 +112,7 @@ fn enabling_sbom_invalidates_fingerprint() {
         .masquerade_as_nightly_cargo(&["sbom"])
         .with_stderr_data(cargo_test_support::str![[r#"
 [COMPILING] foo v0.5.0 ([ROOT]/foo)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -123,7 +124,7 @@ fn enabling_sbom_invalidates_fingerprint() {
         .arg("-Zsbom")
         .masquerade_as_nightly_cargo(&["sbom"])
         .with_stderr_data(cargo_test_support::str![[r#"
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -140,7 +141,7 @@ fn with_multiple_crate_types() {
                 version = "1.2.3"
 
                 [lib]
-                crate-type = ["dylib", "rlib"]
+                crate-type = ["dylib", "staticlib", "rlib"]
             "#,
         )
         .file("src/main.rs", r#"fn main() { let _i = foo::give_five(); }"#)
@@ -173,6 +174,7 @@ fn with_multiple_crate_types() {
       "id": "path+[ROOTURL]/foo#1.2.3",
       "kind": [
         "dylib",
+        "staticlib",
         "rlib"
       ]
     }
@@ -381,7 +383,7 @@ name = "ex_bin"
 
 [[example]]
 name = "ex_lib"
-crate-type = ["rlib", "dylib"]
+crate-type = ["rlib", "dylib", "staticlib"]
             "#,
         )
         .file("src/lib.rs", "pub fn give_five() -> i32 { 5 }")
@@ -445,7 +447,7 @@ crate-type = ["rlib", "dylib"]
         .is_json(),
     );
 
-    for kind in ["rlib", "dylib"] {
+    for kind in ["dylib", "staticlib"] {
         p.assert_file(
             append_sbom_suffix(&p.example_lib("ex_lib", kind)),
             cargo_test_support::str![[r#"
@@ -842,7 +844,7 @@ fn workspace_wrapper() {
         .with_stderr_data(cargo_test_support::str![[r#"
 [COMPILING] foo v0.5.0 ([ROOT]/foo)
 found sbom
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();

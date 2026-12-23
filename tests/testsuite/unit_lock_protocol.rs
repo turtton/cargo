@@ -1938,6 +1938,27 @@ fn fixing_sources_completes_without_publishing_the_old_content_key() {
         .run();
 }
 
+/// Builds the library and checks that its rlib exists: rlibs are not uplifted
+/// to the target directory, so the compiler artifact names where it is.
+fn assert_rlib_built(p: &Project) {
+    let output = compatibility_cargo(p, "build --lib --message-format=json")
+        .build_command()
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let rlibs: Vec<String> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|m| m["reason"] == "compiler-artifact")
+        .flat_map(|m| m["filenames"].as_array().unwrap().clone())
+        .filter_map(|f| f.as_str().map(str::to_owned))
+        .filter(|f| f.ends_with(".rlib"))
+        .collect();
+    assert_eq!(rlibs.len(), 1, "{rlibs:?}");
+    assert!(Path::new(&rlibs[0]).is_file(), "{rlibs:?}");
+}
+
 #[cargo_test]
 fn print_cfg_completes_and_is_not_reused_as_a_compilation() {
     let p = project().file("src/lib.rs", "pub fn foo() {} ").build();
@@ -1946,8 +1967,7 @@ fn print_cfg_completes_and_is_not_reused_as_a_compilation() {
             .with_stdout_contains("target_arch=\"[..]\"")
             .run();
     }
-    compatibility_cargo(&p, "build --lib").run();
-    assert!(p.root().join("target/debug/libfoo.rlib").is_file());
+    assert_rlib_built(&p);
 }
 
 #[cargo_test]
@@ -1959,8 +1979,7 @@ fn unpretty_completes_and_is_not_reused_as_a_compilation() {
             .with_stdout_contains("pub fn foo() {}")
             .run();
     }
-    compatibility_cargo(&p, "build --lib").run();
-    assert!(p.root().join("target/debug/libfoo.rlib").is_file());
+    assert_rlib_built(&p);
 }
 
 #[cargo_test]

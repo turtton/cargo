@@ -8,16 +8,17 @@
 //!
 //! Tests check if directories match some "layout" by using [`CargoPathExt::assert_build_dir_layout`]
 //!
-//! Note: This file is mirrored by build_dir_fine_grain_locking.rs and build_dir_legacy.rs which contain
-//! the same tests with `enabled and the old build-dir layout respectively.
+//! Note: This file is mirrored by build_dir_fine_grain_locking.rs which contains
+//! the same tests with fine grain locking enabled.
 //! New tests should be added to all when applicable.
 
+use std::env::consts::{DLL_PREFIX, DLL_SUFFIX, EXE_SUFFIX};
 use std::path::PathBuf;
 
-use crate::prelude::*;
 use cargo_test_support::registry::{Package, RegistryBuilder};
 use cargo_test_support::{paths, prelude::*, project, str};
-use std::env::consts::{DLL_PREFIX, DLL_SUFFIX, EXE_SUFFIX};
+
+use crate::prelude::*;
 
 #[cargo_test]
 fn binary_with_debug() {
@@ -61,6 +62,53 @@ fn binary_with_debug() {
 [ROOT]/foo/target-dir/debug/foo.d
 
 "#]]);
+}
+
+/// Regression test for https://github.com/rust-lang/cargo/issues/17867
+#[cfg(target_os = "linux")]
+#[cargo_test]
+fn incremental_rebuild_preserves_referenced_dwo_files() {
+    let p = project()
+        .file(
+            "src/main.rs",
+            r#"mod a; fn main() { println!("{}", a::value()); }"#,
+        )
+        .file("src/a.rs", "pub fn value() -> u64 { 1 }")
+        .build();
+
+    let build = || {
+        p.cargo("build")
+            .env("CARGO_INCREMENTAL", "1")
+            .env("CARGO_PROFILE_DEV_SPLIT_DEBUGINFO", "unpacked")
+            .run();
+    };
+    build();
+    let dwo_files: Vec<_> = p
+        .glob("target/debug/build/foo/*/out/*.dwo")
+        .map(Result::unwrap)
+        .collect();
+    assert!(!dwo_files.is_empty());
+    let stale_object = dwo_files[0].with_file_name("stale.o");
+    std::fs::write(&stale_object, b"").unwrap();
+
+    p.change_file("src/a.rs", "pub fn value() -> u64 { 2 }");
+    build();
+
+    assert_not_exists(&stale_object);
+    // Reused codegen units can still refer to .dwo files from the first build.
+    let binary = std::fs::read(p.bin("foo")).unwrap();
+    let mut found_reference = false;
+    for path in &dwo_files {
+        let name = path.file_name().unwrap().as_encoded_bytes();
+        if memchr::memmem::find(&binary, name).is_some() {
+            found_reference = true;
+            assert_exists(path);
+        }
+    }
+    assert!(
+        found_reference,
+        "expected the rebuilt binary to reference a .dwo file from the first build"
+    );
 }
 
 #[cargo_test]
@@ -127,25 +175,25 @@ fn libs() {
         };
 
     // (crate-type, list of final artifacts)
-    let lib_types = [
-        ("lib", ["libfoo.rlib", "libfoo.d"]),
+    let lib_types: [(_, &[&str]); 4] = [
+        ("lib", &[]),
         (
             "dylib",
-            [
+            &[
                 &format!("{DLL_PREFIX}foo{DLL_SUFFIX}"),
                 &format!("{DLL_PREFIX}foo.d"),
             ],
         ),
         (
             "cdylib",
-            [
+            &[
                 &format!("{DLL_PREFIX}foo{DLL_SUFFIX}"),
                 &format!("{DLL_PREFIX}foo.d"),
             ],
         ),
         (
             "staticlib",
-            [
+            &[
                 &format!("{staticlib_prefix}foo{staticlib_suffix}"),
                 &format!("{staticlib_prefix}foo.d"),
             ],
@@ -187,7 +235,7 @@ fn libs() {
     }
 }
 
-#[cargo_test(nightly, reason = "rlib only not uplifted on nightly")]
+#[cargo_test]
 fn rlibs_artifact_location() {
     let p = project()
         .file("src/lib.rs", "")
@@ -202,8 +250,6 @@ fn rlibs_artifact_location() {
         .build();
 
     p.cargo("build --message-format=json")
-        .masquerade_as_nightly_cargo(&["rlib uplifting"])
-        .env_remove("__CARGO_TEMPORARY_STOP_RLIB_UPLIFT_OPT_OUT")
         .with_stdout_data(
             str![[r#"
 [
@@ -232,6 +278,56 @@ fn rlibs_artifact_location() {
 [ROOT]/foo/target-dir/CACHEDIR.TAG
 [ROOT]/foo/target-dir/debug/.cargo-artifact-lock
 [ROOT]/foo/target-dir/debug/.cargo-lock
+
+"#]]);
+}
+
+#[cargo_test]
+fn rlibs_artifact_location_opt_out() {
+    let p = project()
+        .file("src/lib.rs", "")
+        .file(
+            ".cargo/config.toml",
+            r#"
+            [build]
+            target-dir = "target-dir"
+            build-dir = "build-dir"
+            "#,
+        )
+        .build();
+
+    p.cargo("build --message-format=json")
+        .env("__CARGO_TEMPORARY_STOP_RLIB_UPLIFT_OPT_OUT", "1")
+        .with_stdout_data(
+            str![[r#"
+[
+  {
+    "filenames": [
+      "[ROOT]/foo/target-dir/debug/libfoo.rlib",
+      "[ROOT]/foo/build-dir/debug/build/foo/[HASH]/out/libfoo-[HASH].rmeta"
+    ],
+    "reason": "compiler-artifact",
+    "...": "{...}"
+  },
+  {
+    "reason": "build-finished",
+    "success": true
+  }
+]
+"#]]
+            .is_json()
+            .against_jsonlines(),
+        )
+        .run();
+
+    p.root()
+        .join("target-dir")
+        .assert_build_dir_layout(str![[r#"
+[ROOT]/foo/target-dir/CACHEDIR.TAG
+[ROOT]/foo/target-dir/debug/.cargo-artifact-lock
+[ROOT]/foo/target-dir/debug/.cargo-lock
+[ROOT]/foo/target-dir/debug/libfoo.d
+[ROOT]/foo/target-dir/debug/libfoo.rlib
 
 "#]]);
 }
@@ -583,9 +679,8 @@ fn cargo_rustdoc_json_should_output_to_target_dir() {
         .build();
 
     p.cargo("rustdoc --output-format json")
-        .arg("-Zbuild-dir-new-layout")
         .arg("-Zunstable-options")
-        .masquerade_as_nightly_cargo(&["new build-dir layout", "rustdoc-output-format"])
+        .masquerade_as_nightly_cargo(&["rustdoc-output-format"])
         .enable_mac_dsym()
         .run();
 
@@ -624,9 +719,8 @@ fn cargo_doc_json_should_output_to_target_dir() {
         .build();
 
     p.cargo("doc --no-deps --output-format json")
-        .arg("-Zbuild-dir-new-layout")
         .arg("-Zunstable-options")
-        .masquerade_as_nightly_cargo(&["new build-dir layout", "rustdoc-output-format"])
+        .masquerade_as_nightly_cargo(&["rustdoc-output-format"])
         .enable_mac_dsym()
         .run();
 
@@ -1211,7 +1305,6 @@ fn template_should_handle_reject_unmatched_brackets() {
         .build();
 
     p.cargo("build")
-        .masquerade_as_nightly_cargo(&["new build-dir layout"])
         .with_status(101)
         .with_stderr_data(str![[r#"
 [ERROR] unexpected opening bracket `{` in build.build-dir path `foo/{bar`
@@ -1297,7 +1390,7 @@ fn artifact_deps() {
 [LOCKING] 1 package to highest compatible version
 [COMPILING] bar v0.1.0 ([ROOT]/foo/bar)
 [COMPILING] foo v0.0.0 ([ROOT]/foo)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 [RUNNING] `target-dir/debug/foo[EXE]`
 
 "#]])
@@ -1432,7 +1525,7 @@ fn dylib_deps_output_overwrite() {
 [COMPILING] bar v0.1.0 ([ROOT]/foo/bar)
 [COMPILING] baz v0.1.0 ([ROOT]/foo/baz)
 [COMPILING] main v0.0.0 ([ROOT]/foo)
-[FINISHED] `test` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `test` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 [RUNNING] unittests src/main.rs (build-dir/debug/build/main/[HASH]/out/[..])
 [RUNNING] tests/use_both_dylibs.rs (build-dir/debug/build/main/[HASH]/out/[..])
 
@@ -1485,12 +1578,11 @@ fn should_work_with_cargo_default_lib_metadata() {
         .build();
 
     p.cargo("build")
-        .masquerade_as_nightly_cargo(&["new build-dir layout"])
         .env("__CARGO_DEFAULT_LIB_METADATA", "true")
         .enable_mac_dsym()
         .with_stderr_data(str![[r#"
 [COMPILING] foo v0.0.1 ([ROOT]/foo)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -1520,100 +1612,6 @@ fn should_work_with_cargo_default_lib_metadata() {
 [ROOT]/foo/build-dir/debug/build/foo/[HASH]/fingerprint/build-script-build-script-build.timestamp
 [ROOT]/foo/build-dir/debug/build/foo/[HASH]/out/build_script_build[EXE]
 [ROOT]/foo/build-dir/debug/build/foo/[HASH]/out/build_script_build.d
-
-"#]]);
-}
-
-#[cargo_test]
-fn new_layout_opt_out_nightly() {
-    let p = project()
-        .file("src/main.rs", r#"fn main() { println!("Hello, World!") }"#)
-        .file(
-            ".cargo/config.toml",
-            r#"
-            [build]
-            target-dir = "target-dir"
-            build-dir = "build-dir"
-            "#,
-        )
-        .build();
-
-    p.cargo("build")
-        .env("__CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT", "1")
-        .enable_mac_dsym()
-        .run();
-
-    assert_not_exists(&p.root().join("target"));
-
-    p.root().join("build-dir").assert_build_dir_layout(str![[r#"
-[ROOT]/foo/build-dir/.rustc_info.json
-[ROOT]/foo/build-dir/CACHEDIR.TAG
-[ROOT]/foo/build-dir/debug/.cargo-build-lock
-[ROOT]/foo/build-dir/debug/.fingerprint/foo-[HASH]/bin-foo
-[ROOT]/foo/build-dir/debug/.fingerprint/foo-[HASH]/bin-foo.json
-[ROOT]/foo/build-dir/debug/.fingerprint/foo-[HASH]/dep-bin-foo
-[ROOT]/foo/build-dir/debug/.fingerprint/foo-[HASH]/bin-foo.timestamp
-[ROOT]/foo/build-dir/debug/.fingerprint/foo-[HASH]/output-bin-foo
-[ROOT]/foo/build-dir/debug/deps/foo[..][EXE]
-[ROOT]/foo/build-dir/debug/deps/foo[..].d
-
-"#]]);
-
-    p.root()
-        .join("target-dir")
-        .assert_build_dir_layout(str![[r#"
-[ROOT]/foo/target-dir/CACHEDIR.TAG
-[ROOT]/foo/target-dir/debug/.cargo-lock
-[ROOT]/foo/target-dir/debug/.cargo-artifact-lock
-[ROOT]/foo/target-dir/debug/foo[EXE]
-[ROOT]/foo/target-dir/debug/foo.d
-
-"#]]);
-}
-
-#[cargo_test]
-fn new_layout_opt_out_stable() {
-    let p = project()
-        .file("src/main.rs", r#"fn main() { println!("Hello, World!") }"#)
-        .file(
-            ".cargo/config.toml",
-            r#"
-            [build]
-            target-dir = "target-dir"
-            build-dir = "build-dir"
-            "#,
-        )
-        .build();
-
-    p.cargo("build")
-        .env("__CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT", "1")
-        .enable_mac_dsym()
-        .run();
-
-    assert_not_exists(&p.root().join("target"));
-
-    p.root().join("build-dir").assert_build_dir_layout(str![[r#"
-[ROOT]/foo/build-dir/.rustc_info.json
-[ROOT]/foo/build-dir/CACHEDIR.TAG
-[ROOT]/foo/build-dir/debug/.cargo-build-lock
-[ROOT]/foo/build-dir/debug/.fingerprint/foo-[HASH]/bin-foo
-[ROOT]/foo/build-dir/debug/.fingerprint/foo-[HASH]/bin-foo.json
-[ROOT]/foo/build-dir/debug/.fingerprint/foo-[HASH]/dep-bin-foo
-[ROOT]/foo/build-dir/debug/.fingerprint/foo-[HASH]/bin-foo.timestamp
-[ROOT]/foo/build-dir/debug/.fingerprint/foo-[HASH]/output-bin-foo
-[ROOT]/foo/build-dir/debug/deps/foo[..][EXE]
-[ROOT]/foo/build-dir/debug/deps/foo[..].d
-
-"#]]);
-
-    p.root()
-        .join("target-dir")
-        .assert_build_dir_layout(str![[r#"
-[ROOT]/foo/target-dir/CACHEDIR.TAG
-[ROOT]/foo/target-dir/debug/.cargo-lock
-[ROOT]/foo/target-dir/debug/.cargo-artifact-lock
-[ROOT]/foo/target-dir/debug/foo[EXE]
-[ROOT]/foo/target-dir/debug/foo.d
 
 "#]]);
 }

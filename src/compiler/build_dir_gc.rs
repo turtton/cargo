@@ -86,8 +86,9 @@ use filetime::FileTime;
 use tracing::debug;
 
 use crate::compiler::BuildRunner;
+use crate::compiler::fingerprint;
 use crate::compiler::locking::{GC_LOCK_FILE, WRITE_LOCK_FILE};
-use crate::compiler::shared_units::{self, OUT_LINKS_DIR};
+use crate::compiler::shared_units::{self, OUT_LINKS_DIR, VARIANTS_DIR};
 use crate::util::flock;
 use crate::util::time_span::maybe_parse_time_span;
 use crate::util::{CargoResult, GlobalContext, HumanBytes};
@@ -236,8 +237,7 @@ pub fn run(build_runner: &BuildRunner<'_, '_>, build_start: SystemTime) {
 fn run_inner(build_runner: &BuildRunner<'_, '_>, build_start: SystemTime) -> CargoResult<()> {
     build_runner.lock_manager.release_gc_locks();
     let gctx = build_runner.bcx.gctx;
-    // The old layout mixes the files of all units in shared directories.
-    if !gctx.cli_unstable().build_dir_new_layout || features::is_fork_defaults_opt_out() {
+    if features::is_fork_defaults_opt_out() {
         return Ok(());
     }
     let Some(settings) = GcSettings::from_config(build_runner)? else {
@@ -305,6 +305,7 @@ fn run_inner(build_runner: &BuildRunner<'_, '_>, build_start: SystemTime) -> Car
             &mut removed,
         )?;
         if dir == root {
+            collect_variants(&root, settings.shared_max_unused)?;
             let target_dir = ws.target_dir().into_path_unlocked();
             collect_orphan_outputs(&target_dir, settings.max_unused, &mut removed)?;
             if !root.starts_with(&target_dir) {
@@ -355,6 +356,23 @@ fn run_inner(build_runner: &BuildRunner<'_, '_>, build_start: SystemTime) -> Car
                 HumanBytes(removed.bytes)
             ),
         )?;
+    }
+    Ok(())
+}
+
+/// Removes the records of unit variants (see `shared_units`) no build has read
+/// for `max_unused`. Each is a few hundred bytes, and losing one while its
+/// units are in use rebuilds them, so they are kept longer than units.
+fn collect_variants(root: &Path, max_unused: Duration) -> CargoResult<()> {
+    let Ok(entries) = fs::read_dir(root.join(VARIANTS_DIR)) else {
+        return Ok(());
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if age(mtime(&path)) > max_unused {
+            // Another Cargo may have removed it.
+            let _ = fs::remove_file(&path);
+        }
     }
     Ok(())
 }
@@ -437,6 +455,15 @@ fn record_variants(build_runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
         if !dir.starts_with(&shared) || !dir.is_dir() {
             continue;
         }
+        // The settings and watched variables that give the unit a directory
+        // of its own (see `compute_metadata`): units that differ in them
+        // serve different workspaces and do not replace each other.
+        let settings = fingerprint::unit_settings_hash(build_runner, unit)?;
+        let env = if unit.mode.is_run_custom_build() {
+            fingerprint::script_env_hash(&files.fingerprint_file_path(unit, ""))
+        } else {
+            0
+        };
         let variant = crate::util::to_hex(crate::util::hash_u64((
             unit.pkg.name().as_str(),
             unit.pkg.package_id().source_id().is_git(),
@@ -448,6 +475,8 @@ fn record_variants(build_runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
             &unit.rustflags,
             build_runner.bcx.extra_args_for(unit),
             &build_runner.bcx.rustc().verbose_version,
+            settings,
+            env,
         )));
         let file = dir.join(VARIANT_FILE);
         if fs::read_to_string(&file).ok().as_deref() != Some(&variant) {
@@ -1273,7 +1302,7 @@ fn remove_dangling_out_link(gctx: &GlobalContext, link: &Path) -> CargoResult<()
     // No other locks may be acquired while this lock is held. A builder could
     // have repointed the candidate since the first observation.
     if is_dangling_out_link(link)? {
-        fs::remove_file(link)?;
+        shared_units::remove_out_dir_link(link)?;
     }
     Ok(())
 }

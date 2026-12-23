@@ -31,6 +31,19 @@
 //! [`CompileMode::RunCustomBuild`]: crate::compiler::CompileMode::RunCustomBuild
 //! [instructions]: https://doc.rust-lang.org/cargo/reference/build-scripts.html#outputs-of-the-build-script
 
+use std::collections::BTreeSet;
+use std::collections::hash_map::Entry;
+use std::path::{Path, PathBuf};
+use std::str;
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context as _, bail};
+use cargo_platform::Cfg;
+use cargo_util::collections::HashMap;
+use cargo_util::collections::HashSet;
+use cargo_util::paths;
+use cargo_util_schemas::manifest::RustVersion;
+
 use super::{BuildRunner, Job, Unit, Work, fingerprint, get_dynamic_search_path};
 use crate::compiler::CompileMode;
 use crate::compiler::artifact;
@@ -40,17 +53,6 @@ use crate::util::errors::CargoResult;
 use crate::util::internal;
 use crate::util::machine_message::{self, Message};
 use crate::workspace::{PackageId, Target, profiles::ProfileRoot};
-use anyhow::{Context as _, bail};
-use cargo_platform::Cfg;
-use cargo_util::collections::HashMap;
-use cargo_util::collections::HashSet;
-use cargo_util::paths;
-use cargo_util_schemas::manifest::RustVersion;
-use std::collections::BTreeSet;
-use std::collections::hash_map::Entry;
-use std::path::{Path, PathBuf};
-use std::str;
-use std::sync::{Arc, Mutex};
 
 /// A build script instruction that tells Cargo to display an error after the
 /// build script has finished running. Read [the doc] for more.
@@ -357,22 +359,14 @@ fn build_work(
         .expect("running a script not depending on an actual script");
     let script_dir = build_runner.files().build_script_dir(build_script_unit);
 
-    let script_out_dir = if bcx.gctx.cli_unstable().build_dir_new_layout {
-        build_runner.files().out_dir_new_layout(unit)
-    } else {
-        build_runner.files().build_script_out_dir(unit)
-    };
+    let script_out_dir = build_runner.files().out_dir(unit);
 
     if let Some(deps) = unit.pkg.manifest().metabuild() {
         prepare_metabuild(build_runner, build_script_unit, deps)?;
     }
 
     // Building the command to execute
-    let bin_name = if bcx.gctx.cli_unstable().build_dir_new_layout {
-        unit.target.crate_name()
-    } else {
-        unit.target.name().to_string()
-    };
+    let bin_name = unit.target.crate_name();
     let to_exec = script_dir.join(bin_name);
 
     // Start preparing the process to execute, starting out with some
@@ -537,6 +531,10 @@ fn build_work(
     let extra_verbose = bcx.gctx.extra_verbose();
     let capture_rusage = bcx.capture_rusage();
     let metadata_hash = build_runner.get_run_build_script_metadata(unit);
+    let shared_record = build_runner
+        .shared_units
+        .as_ref()
+        .and_then(|s| s.script_record(unit, build_runner.files().metadata(unit).unit_id()));
 
     let nightly_features_allowed = build_runner.bcx.gctx.nightly_features_allowed;
     let targets: Vec<Target> = unit.pkg.targets().to_vec();
@@ -700,14 +698,18 @@ fn build_work(
         // This is also the location where we provide feedback into the build
         // state informing what variables were discovered via our script as
         // well.
-        paths::write(&run_files.stdout, &output.stdout)?;
+        let stdout = match &shared_record {
+            Some(record) => record.relativize(&output.stdout),
+            None => output.stdout,
+        };
+        paths::write(&run_files.stdout, &stdout)?;
         // This mtime shift allows Cargo to detect if a source file was
         // modified in the middle of the build.
-        paths::set_file_time_no_err(run_files.stdout, timestamp);
+        paths::set_file_time_no_err(&run_files.stdout, timestamp);
         paths::write(&run_files.stderr, &output.stderr)?;
         paths::write(&run_files.root_output, paths::path2bytes(&script_out_dir)?)?;
         let parsed_output = BuildOutput::parse(
-            &output.stdout,
+            &stdout,
             library_name,
             &pkg_descr,
             &script_out_dir,
@@ -716,6 +718,15 @@ fn build_work(
             &targets,
             &msrv,
         )?;
+        if let Some(record) = &shared_record {
+            record.write(
+                &stdout,
+                &parsed_output.rerun_if_changed,
+                &parsed_output.rerun_if_env_changed,
+                &script_out_dir,
+                timestamp,
+            )?;
+        }
 
         build_script_outputs
             .lock()
@@ -1432,11 +1443,7 @@ impl PreparedBuildOutput {
     pub fn new(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Self {
         Self {
             files: BuildScriptRunFiles::for_unit(build_runner, unit),
-            out_dir: if build_runner.bcx.gctx.cli_unstable().build_dir_new_layout {
-                build_runner.files().out_dir_new_layout(unit)
-            } else {
-                build_runner.files().build_script_out_dir(unit)
-            },
+            out_dir: build_runner.files().out_dir(unit),
             library_name: unit.pkg.library().map(|t| t.crate_name()),
             pkg_descr: unit.pkg.to_string(),
             targets: unit.pkg.targets().to_vec(),
@@ -1474,11 +1481,7 @@ fn prev_build_output(
     build_runner: &mut BuildRunner<'_, '_>,
     unit: &Unit,
 ) -> (Option<BuildOutput>, PathBuf) {
-    let script_out_dir = if build_runner.bcx.gctx.cli_unstable().build_dir_new_layout {
-        build_runner.files().out_dir_new_layout(unit)
-    } else {
-        build_runner.files().build_script_out_dir(unit)
-    };
+    let script_out_dir = build_runner.files().out_dir(unit);
     let run_files = BuildScriptRunFiles::for_unit(build_runner, unit);
 
     let prev_script_out_dir = paths::read_bytes(&run_files.root_output)
@@ -1551,11 +1554,7 @@ struct BuildScriptRunFiles {
 impl BuildScriptRunFiles {
     pub fn for_unit(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Self {
         let root = build_runner.files().build_script_run_dir(unit);
-        let stdout = if build_runner.bcx.gctx.cli_unstable().build_dir_new_layout {
-            root.join("stdout")
-        } else {
-            root.join("output")
-        };
+        let stdout = root.join("stdout");
         let stderr = root.join("stderr");
         let root_output = root.join("root-output");
         Self {
