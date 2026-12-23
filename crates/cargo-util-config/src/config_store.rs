@@ -1,12 +1,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use ConfigValue as CV;
 use anyhow::{Context as _, Result, bail};
-
-use super::{ConfigKey, ConfigValue, Definition, DefinitionKind, MergePriority};
 use cargo_util::collections::{BuildHasher, HashMap};
 
-use ConfigValue as CV;
+use super::{ConfigKey, ConfigValue, Definition, Scope};
 
 #[derive(Default, Debug)]
 pub struct ConfigStore {
@@ -19,14 +18,14 @@ impl ConfigStore {
     pub const fn new() -> Self {
         Self {
             values: HashMap::with_hasher(BuildHasher),
-            def: Definition::BuiltIn,
+            def: Definition::builtin(),
         }
     }
 
     pub fn from_values(values: HashMap<String, ConfigValue>) -> Self {
         Self {
             values,
-            def: Definition::BuiltIn,
+            def: Definition::builtin(),
         }
     }
 
@@ -46,25 +45,25 @@ impl ConfigStore {
         // Merge from highest precedence, so ties keep the value already merged.
         for mut layer in layers.into_iter().rev() {
             layer.values.remove("include");
-            merged.merge(layer, MergePriority::Definition)?;
+            merged.merge(layer)?;
         }
         Ok(merged)
     }
 
     /// Loads configuration from a path without processing includes.
-    pub fn read_layer(path: &Path, definition_kind: DefinitionKind) -> Result<Self> {
-        tracing::debug!(?path, ?definition_kind, "load config from file");
+    pub fn read_layer(path: &Path, scope: Scope) -> Result<Self> {
+        tracing::debug!(?path, ?scope, "load config from file");
 
         let contents = fs::read_to_string(path)
             .with_context(|| format!("failed to read configuration file `{}`", path.display()))?;
         let toml = contents.parse::<toml::Table>().with_context(|| {
             format!("could not parse TOML configuration in `{}`", path.display())
         })?;
-        let def = match definition_kind {
-            DefinitionKind::Cli => Definition::Cli(Some(path.into())),
-            DefinitionKind::Path => Definition::Path(path.into()),
-            DefinitionKind::BuiltIn => Definition::BuiltIn,
-            DefinitionKind::Environment => {
+        let def = match scope {
+            Scope::Cli => Definition::cli(Some(path.into())),
+            Scope::Path => Definition::path(path.into()),
+            Scope::BuiltIn => Definition::builtin(),
+            Scope::Environment => {
                 unimplemented!("Environment defiinitions are not supported")
             }
         };
@@ -104,7 +103,7 @@ impl ConfigStore {
             );
         }
 
-        let table = CV::from_toml(Definition::Cli(None), toml::Value::Table(doc))
+        let table = CV::from_toml(Definition::cli(None), toml::Value::Table(doc))
             .with_context(|| format!("failed to convert --config argument `{arg}`"))?;
         Ok(Self::from_table_value(table).unwrap())
     }
@@ -120,13 +119,11 @@ impl ConfigStore {
 
     /// Merge the given values into self.
     ///
-    /// Tables merge recursively. [`MergePriority`] controls value replacement and list ordering.
-    ///
-    /// Container and non-container types cannot be mixed.
-    pub fn merge(&mut self, from: Self, priority: MergePriority) -> Result<()> {
+    /// See [`ConfigValue::merge`] for how values are merged.
+    pub fn merge(&mut self, from: Self) -> Result<()> {
         let mut root_cv = std::mem::take(self).into_value();
         let from = from.into_value();
-        root_cv.merge(from, priority)?;
+        root_cv.merge(from)?;
         *self = Self::from_table_value(root_cv).unwrap();
 
         Ok(())
@@ -152,7 +149,7 @@ impl ConfigStore {
             // with no key). The definition here shouldn't matter.
             return Ok(Some(CV::Table(
                 vals.clone(),
-                Definition::Path(PathBuf::new()),
+                Definition::path(PathBuf::new()),
             )));
         }
         let mut parts = key.parts().enumerate();

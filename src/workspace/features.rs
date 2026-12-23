@@ -127,7 +127,6 @@ use std::str::FromStr;
 use anyhow::{Error, bail};
 use cargo_util::ProcessBuilder;
 use serde::{Deserialize, Serialize};
-use tracing::debug;
 
 use crate::GlobalContext;
 use crate::resolver::ResolveBehavior;
@@ -844,7 +843,6 @@ macro_rules! unstable_cli_options {
                     ),*
                 };
 
-                unstable.build_dir_new_layout = !is_new_build_dir_layout_opt_out();
                 // Lets builds of several checkouts sharing a build-dir run concurrently.
                 unstable.fine_grain_locking =
                     !is_fine_grain_locking_opt_out() && !is_fork_defaults_opt_out();
@@ -889,7 +887,6 @@ unstable_cli_options!(
     binary_dep_depinfo: bool = ("Track changes to dependency artifacts"),
     bindeps: bool = ("Allow Cargo packages to depend on bin, cdylib, and staticlib crates, and use the artifacts built by those crates"),
     build_analysis: bool = ("Record and persist build metrics across runs, with commands to query past builds."),
-    build_dir_new_layout: bool = ("Use the new build-dir filesystem layout"),
     #[serde(deserialize_with = "deserialize_comma_separated_list")]
     build_std: Option<Vec<String>>  = ("Enable Cargo to compile the standard library itself as part of a crate graph compilation"),
     #[serde(deserialize_with = "deserialize_comma_separated_list")]
@@ -904,14 +901,13 @@ unstable_cli_options!(
     fix_edition: Option<FixEdition> = ("Permanently unstable edition migration helper"),
     gc: bool = ("Track cache usage and \"garbage collect\" unused files"),
     #[serde(deserialize_with = "deserialize_git_features")]
-    git: Option<GitFeatures> = ("Enable support for shallow git fetch operations"),
+    git: Option<GitFeatures> = ("Enable support for unstable git operations"),
     #[serde(deserialize_with = "deserialize_gitoxide_features")]
     gitoxide: Option<GitoxideFeatures> = ("Use gitoxide for the given git interactions, or all of them if no argument is given"),
     hint_min_opt_level: bool = ("Enable the `hints.min-opt-level` manifest key"),
     hint_msrv: bool = ("Enable passing `package.rust-version` to rustc for lints"),
     host_config: bool = ("Enable the `[host]` section in the .cargo/config.toml file"),
     json_target_spec: bool = ("Enable `.json` target spec files"),
-    mem_stats: bool = ("Report peak memory usage per build unit in --timings output"),
     minimal_versions: bool = ("Resolve minimal dependency versions instead of maximum"),
     msrv_policy: bool = ("Enable rust-version aware policy within cargo"),
     mtime_on_use: bool = ("Configure Cargo to update the mtime of used files"),
@@ -934,10 +930,12 @@ unstable_cli_options!(
     script: bool = ("Enable support for single-file, `.rs` packages"),
     section_timings: bool = ("Enable support for extended compilation sections in --timings output"),
     separate_nightlies: bool,
+    shared_object_storage: bool = ("Enable shared object storage"),
     skip_rustdoc_fingerprint: bool,
     target_applies_to_host: bool = ("Enable the `target-applies-to-host` key in the .cargo/config.toml file"),
     term_graphics: bool = ("Enable the `term.graphics` key in the .cargo/config.toml file"),
     unstable_options: bool = ("Allow the usage of unstable options"),
+    version_availability: bool = ("Respect the `availability` field for version resolution"),
 );
 
 const STABILIZED_COMPILE_PROGRESS: &str = "The progress bar is now always \
@@ -1037,6 +1035,9 @@ const STABILIZED_MIN_PUBLISH_AGE: &str =
 
 const STABILIZED_TRIM_PATHS: &str = "The `trim-paths` profile option is now always available.";
 
+const STABILIZED_MEM_STATS: &str =
+    "Peak memory usage per unit is now always reported in `--timings` output.";
+
 fn deserialize_comma_separated_list<'de, D>(
     deserializer: D,
 ) -> Result<Option<Vec<String>>, D::Error>
@@ -1062,6 +1063,10 @@ pub struct GitFeatures {
     pub shallow_index: bool,
     /// When cloning git dependencies, perform a shallow clone and maintain shallowness on subsequent fetches.
     pub shallow_deps: bool,
+    /// check out git dependencies with the `git` CLI
+    pub checkout: bool,
+    /// resolve git references with the `git` CLI
+    pub resolve_ref: bool,
 }
 
 impl GitFeatures {
@@ -1069,14 +1074,21 @@ impl GitFeatures {
         GitFeatures {
             shallow_index: true,
             shallow_deps: true,
+            checkout: true,
+            resolve_ref: true,
         }
     }
 
     fn expecting() -> String {
-        let fields = ["`shallow-index`", "`shallow-deps`"];
+        let fields = [
+            "`shallow-index`",
+            "`shallow-deps`",
+            "`checkout`",
+            "`resolve-ref`",
+        ];
         format!(
             "unstable 'git' only takes {} as valid inputs",
-            fields.join(" and ")
+            fields.join(", ")
         )
     }
 }
@@ -1137,12 +1149,16 @@ fn parse_git(it: impl Iterator<Item = impl AsRef<str>>) -> CargoResult<Option<Gi
     let GitFeatures {
         shallow_index,
         shallow_deps,
+        checkout,
+        resolve_ref,
     } = &mut out;
 
     for e in it {
         match e.as_ref() {
             "shallow-index" => *shallow_index = true,
             "shallow-deps" => *shallow_deps = true,
+            "checkout" => *checkout = true,
+            "resolve-ref" => *resolve_ref = true,
             _ => {
                 bail!(GitFeatures::expecting())
             }
@@ -1277,8 +1293,6 @@ impl CliUnstable {
         for flag in flags {
             self.add(flag, &mut warnings)?;
         }
-
-        self.implicitly_enable_features_if_needed();
 
         Ok(warnings)
     }
@@ -1417,6 +1431,7 @@ impl CliUnstable {
             "cargo-lints" => stabilized_warn(k, "1.100", STABILIZED_CARGO_LINTS),
             "min-publish-age" => stabilized_warn(k, "1.100", STABILIZED_MIN_PUBLISH_AGE),
             "trim-paths" => stabilized_warn(k, "1.101", STABILIZED_TRIM_PATHS),
+            "mem-stats" => stabilized_warn(k, "1.103", STABILIZED_MEM_STATS),
 
             // Unstable features
             // Sorted alphabetically:
@@ -1455,7 +1470,6 @@ impl CliUnstable {
             "json-target-spec" => self.json_target_spec = parse_empty(k, v)?,
             "hint-msrv" => self.hint_msrv = parse_empty(k, v)?,
             "next-lockfile-bump" => self.next_lockfile_bump = parse_empty(k, v)?,
-            "mem-stats" => self.mem_stats = parse_empty(k, v)?,
             "minimal-versions" => self.minimal_versions = parse_empty(k, v)?,
             "msrv-policy" => self.msrv_policy = parse_empty(k, v)?,
             // can also be set in .cargo/config or with and ENV
@@ -1476,6 +1490,7 @@ impl CliUnstable {
             "sbom" => self.sbom = parse_empty(k, v)?,
             "section-timings" => self.section_timings = parse_empty(k, v)?,
             "separate-nightlies" => self.separate_nightlies = parse_empty(k, v)?,
+            "shared-object-storage" => self.shared_object_storage = parse_empty(k, v)?,
             "checksum-freshness" => self.checksum_freshness = parse_empty(k, v)?,
             "skip-rustdoc-fingerprint" => self.skip_rustdoc_fingerprint = parse_empty(k, v)?,
             "script" => self.script = parse_empty(k, v)?,
@@ -1483,6 +1498,7 @@ impl CliUnstable {
             "panic-immediate-abort" => self.panic_immediate_abort = parse_empty(k, v)?,
             "term-graphics" => self.term_graphics = parse_empty(k, v)?,
             "unstable-options" => self.unstable_options = parse_empty(k, v)?,
+            "version-availability" => self.version_availability = parse_empty(k, v)?,
             _ => bail!(
                 "\
             unknown `-Z` flag specified: {k}\n\n\
@@ -1569,13 +1585,6 @@ impl CliUnstable {
             );
         }
     }
-
-    fn implicitly_enable_features_if_needed(&mut self) {
-        if self.fine_grain_locking && !self.build_dir_new_layout {
-            debug!("-Zbuild-dir-new-layout implicitly enabled by -Zfine-grain-locking");
-            self.build_dir_new_layout = true;
-        }
-    }
 }
 
 /// Returns the current release channel ("stable", "beta", "nightly", "dev").
@@ -1626,6 +1635,11 @@ pub fn uses_nightly_defaults(rustc_version: &semver::Version) -> bool {
         || (!is_fork_defaults_opt_out() && matches!(rustc_version.pre.as_str(), "dev" | "nightly"))
 }
 
+/// Temporary escape hatch to keep uplifting rlibs into the target-dir.
+///
+/// Not part of the public interface.
+/// To be removed once it has shipped in one or two stable releases.
+/// See <https://github.com/rust-lang/cargo/issues/17278>.
 #[expect(
     clippy::disallowed_methods,
     reason = "Temporary opt out that is not part of the public interface"
@@ -1654,14 +1668,6 @@ pub fn is_fork_defaults_opt_out() -> bool {
 )]
 fn is_fine_grain_locking_opt_out() -> bool {
     std::env::var("__CARGO_TEMPORARY_FINE_GRAIN_LOCKING_OPT_OUT").as_deref() == Ok("1")
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "Temporary opt out that is not part of the public interface"
-)]
-fn is_new_build_dir_layout_opt_out() -> bool {
-    std::env::var("__CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT").as_deref() == Ok("1")
 }
 
 /// Generate a link to Cargo documentation for the current release channel

@@ -21,15 +21,11 @@
 //! The precedence is explained in [`ProfileMaker`].
 //! The algorithm happens within [`ProfileMaker::get_profile`].
 
-use crate::compiler::{CompileKind, CompileTarget, Unit};
-use crate::context;
-use crate::resolver::Resolve;
-use crate::resolver::features::FeaturesFor;
-use crate::util::interning::InternedString;
-use crate::util::{CargoResult, GlobalContext, closest_msg};
-use crate::workspace::dependency::Artifact;
-use crate::workspace::parser::validate_profile;
-use crate::workspace::{PackageId, PackageIdSpec, PackageIdSpecQuery, Target, Workspace};
+use std::collections::BTreeMap;
+use std::hash::Hash;
+use std::ops::RangeInclusive;
+use std::{cmp, fmt, hash};
+
 use anyhow::{Context as _, bail};
 use cargo_util::collections::{HashMap, HashSet};
 use cargo_util::is_ci;
@@ -38,10 +34,17 @@ use cargo_util_schemas::manifest::{
     ProfilePackageSpec, StringOrBool, TomlDebugInfo, TomlProfile, TomlProfiles,
 };
 use cargo_util_terminal::Shell;
-use std::collections::BTreeMap;
-use std::hash::Hash;
-use std::ops::RangeInclusive;
-use std::{cmp, fmt, hash};
+
+use crate::compiler::{CompileKind, CompileTarget, Unit};
+use crate::context;
+use crate::resolver::Resolve;
+use crate::resolver::features::FeaturesFor;
+use crate::util::interning::InternedString;
+use crate::util::{CargoResult, GlobalContext, closest_msg};
+use crate::workspace::dependency::Artifact;
+use crate::workspace::features;
+use crate::workspace::parser::validate_profile;
+use crate::workspace::{PackageId, PackageIdSpec, PackageIdSpecQuery, Target, Workspace};
 
 /// Collection of all profiles.
 ///
@@ -85,7 +88,8 @@ impl Profiles {
                 .or_else(|| is_ci().then_some(false)),
         };
         let mut profiles = merge_config_profiles(ws, requested_profile)?;
-        let rustc_host = ws.gctx().load_global_rustc(Some(ws))?.host;
+        let rustc = ws.gctx().load_global_rustc(Some(ws))?;
+        let rustc_host = rustc.host;
 
         let mut profile_makers = Profiles {
             incremental,
@@ -98,7 +102,11 @@ impl Profiles {
             default_dev_codegen_backend: None,
         };
 
-        Self::add_root_profiles(&mut profile_makers, &profiles);
+        Self::add_root_profiles(
+            &mut profile_makers,
+            &profiles,
+            features::is_nightly_toolchain(&rustc.version),
+        );
 
         // Merge with predefined profiles.
         use std::collections::btree_map::Entry;
@@ -140,10 +148,17 @@ impl Profiles {
     fn add_root_profiles(
         profile_makers: &mut Profiles,
         profiles: &BTreeMap<InternedString, TomlProfile>,
+        is_nightly_toolchain: bool,
     ) {
+        let mut dev = Profile::default_dev();
+        if is_nightly_toolchain {
+            // Held back from stable until the transition concerns are addressed.
+            // See https://github.com/rust-lang/cargo/issues/17788
+            dev.debuginfo = DebugInfo::Resolved(TomlDebugInfo::LineTablesOnly);
+        }
         profile_makers.by_name.insert(
             "dev".into(),
-            ProfileMaker::new(Profile::default_dev(), profiles.get("dev").cloned()),
+            ProfileMaker::new(dev, profiles.get("dev").cloned()),
         );
 
         profile_makers.by_name.insert(
@@ -772,8 +787,8 @@ impl Default for Profile {
             codegen_backend: None,
             codegen_units: None,
             debuginfo: DebugInfo::Resolved(TomlDebugInfo::None),
-            debug_assertions: false,
             split_debuginfo: None,
+            debug_assertions: false,
             overflow_checks: false,
             rpath: false,
             incremental: false,
@@ -844,7 +859,7 @@ impl Profile {
         Profile {
             name: "dev".into(),
             root: ProfileRoot::Debug,
-            debuginfo: DebugInfo::Resolved(TomlDebugInfo::LineTablesOnly),
+            debuginfo: DebugInfo::Resolved(TomlDebugInfo::Full),
             debug_assertions: true,
             overflow_checks: true,
             incremental: true,
@@ -856,8 +871,8 @@ impl Profile {
     fn default_release() -> Profile {
         Profile {
             name: "release".into(),
-            root: ProfileRoot::Release,
             opt_level: "3".into(),
+            root: ProfileRoot::Release,
             ..Profile::default()
         }
     }
@@ -962,7 +977,7 @@ impl Hash for DebugInfo {
 
 impl PartialOrd for DebugInfo {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        self.into_inner().partial_cmp(&other.into_inner())
+        Some(self.cmp(other))
     }
 }
 
@@ -1088,7 +1103,7 @@ impl Hash for Strip {
 
 impl PartialOrd for Strip {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        self.into_inner().partial_cmp(&other.into_inner())
+        Some(self.cmp(other))
     }
 }
 

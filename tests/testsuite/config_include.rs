@@ -1,6 +1,5 @@
 //! Tests for `include` config field.
 
-use crate::prelude::*;
 use cargo_test_support::compare::assert_e2e;
 use cargo_test_support::str;
 
@@ -8,6 +7,7 @@ use super::config::GlobalContextBuilder;
 use super::config::assert_error;
 use super::config::write_config_at;
 use super::config::write_config_toml;
+use crate::prelude::*;
 
 #[cargo_test]
 fn simple() {
@@ -386,7 +386,8 @@ fn bad_format() {
 could not load Cargo configuration
 
 Caused by:
-  expected a list of strings or a list of tables, but found integer at `include` in `[ROOT]/.cargo/config.toml
+  invalid configuration for key `include`
+expected a list, but found a integer for `include` in [ROOT]/.cargo/config.toml
 "#]],
     );
 }
@@ -435,6 +436,54 @@ failed to merge key `foo` between [ROOT]/.cargo/other.toml and [ROOT]/.cargo/con
 
 Caused by:
   failed to merge config value from `[ROOT]/.cargo/config.toml` into `[ROOT]/.cargo/other.toml`: expected string, but found array
+"#]],
+    );
+}
+
+#[cargo_test]
+fn cli_merge_failed_between_file_and_include() {
+    write_config_at(
+        "cli.toml",
+        "
+        include = ['other.toml']
+        foo = ['a']
+        ",
+    );
+    write_config_at("other.toml", "foo = 'b'");
+    let gctx = GlobalContextBuilder::new()
+        .config_arg("cli.toml")
+        .build_err();
+    assert_error(
+        gctx.unwrap_err(),
+        str![[r#"
+failed to merge --config argument `cli.toml`
+
+Caused by:
+  failed to merge key `foo` between [ROOT]/cli.toml and [ROOT]/other.toml
+
+Caused by:
+  failed to merge config value from `[ROOT]/other.toml` into `[ROOT]/cli.toml`: expected array, but found string
+"#]],
+    );
+}
+
+#[cargo_test]
+fn cli_merge_failed_between_includes() {
+    write_config_at(".cargo/one.toml", "foo = ['a']");
+    write_config_at(".cargo/two.toml", "foo = 'b'");
+    let gctx = GlobalContextBuilder::new()
+        .config_arg("include=['.cargo/one.toml', '.cargo/two.toml']")
+        .build_err();
+    assert_error(
+        gctx.unwrap_err(),
+        str![[r#"
+failed to merge --config argument `include=['.cargo/one.toml', '.cargo/two.toml']`
+
+Caused by:
+  failed to merge key `foo` between [ROOT]/.cargo/two.toml and [ROOT]/.cargo/one.toml
+
+Caused by:
+  failed to merge config value from `[ROOT]/.cargo/one.toml` into `[ROOT]/.cargo/two.toml`: expected string, but found array
 "#]],
     );
 }
@@ -581,7 +630,10 @@ fn table_missing_required_field() {
 could not load Cargo configuration
 
 Caused by:
-  missing field `path` at `include[0]` in `[ROOT]/.cargo/config.toml`
+  error in [ROOT]/.cargo/config.toml: failed to parse config at `include[0]`
+
+Caused by:
+  missing field `path`
 "#]],
     );
 }

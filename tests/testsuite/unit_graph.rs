@@ -1,9 +1,10 @@
 //! Tests for --unit-graph option.
 
-use crate::prelude::*;
 use cargo_test_support::project;
 use cargo_test_support::registry::Package;
 use cargo_test_support::str;
+
+use crate::prelude::*;
 
 #[cargo_test]
 fn gated() {
@@ -41,6 +42,11 @@ fn simple() {
 
             [dependencies]
             a = "1.0"
+
+            # Pinned debug level because the default differs between stable and nightly toolchains
+            # See https://github.com/rust-lang/cargo/issues/17788
+            [profile.dev]
+            debug = "line-tables-only"
             "#,
         )
         .file("src/lib.rs", "")

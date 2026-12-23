@@ -10,24 +10,24 @@
 //! Schema types here should only contain data and simple accessor methods.
 //! Avoid depending on Cargo's `GlobalContext` directly.
 
-use cargo_util::collections::HashMap;
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::path::Path;
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::{fmt, hash};
 
+use anyhow::Result;
 use cargo_credential::Secret;
+use cargo_util::collections::HashMap;
+use cargo_util::paths;
 use cargo_util_schemas::manifest::ProfileName;
 use serde::Deserialize;
 use serde::Serialize;
 use serde::de;
 use serde::de::Error;
 use serde_untagged::UntaggedEnumVisitor;
-
-use std::path::Path;
-use std::path::PathBuf;
-
-use anyhow::Result;
 
 use super::CRATES_IO_REGISTRY;
 use super::Definition;
@@ -41,9 +41,12 @@ pub use cargo_util_schemas::manifest::TomlProfiles;
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub struct Config {
+    pub include: Option<Vec<IncludeConfig>>,
+
     pub paths: Option<Vec<ConfigRootRelativePath>>,
     pub target_applies_to_host: Option<bool>,
 
+    pub alias: Option<Aliases>,
     pub build: Option<CargoBuildConfig>,
     pub cache: Option<CargoCacheConfig>,
     pub cargo_new: Option<CargoNewConfig>,
@@ -52,6 +55,7 @@ pub struct Config {
     pub env: Option<EnvConfig>,
     pub future_incompat_report: Option<CargoFutureIncompatConfig>,
     pub http: Option<CargoHttpConfig>,
+    pub install: Option<InstallConfig>,
     pub net: Option<CargoNetConfig>,
     pub patch: Option<HashMap<String, HashMap<String, PatchDependency>>>,
     pub path_bases: Option<HashMap<String, ConfigRootRelativePath>>,
@@ -68,9 +72,135 @@ pub struct Config {
 /// Cargo's `credentials.toml` file
 #[cfg(feature = "unstable-schema")]
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
 pub struct Credentials {
     pub registry: Option<RegistryCredential>,
     pub registries: Option<HashMap<String, RegistryCredential>>,
+}
+
+#[cfg_attr(feature = "unstable-schema", derive(schemars::JsonSchema))]
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum IncludeConfig {
+    Simple(ConfigParentRelativePath),
+    Detailed(DetailedIncludeConfig),
+}
+
+impl<'de> Deserialize<'de> for IncludeConfig {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // HACK: Workaround the serialization protocol for `ConfigParentRelativePath` / `Value` is
+        // a newtype, making it messier to use in `IncludeConfig::Simple`.
+        enum RawIncludeConfig {
+            Simple(String),
+            Detailed(DetailedIncludeConfig),
+        }
+
+        impl<'de> Deserialize<'de> for RawIncludeConfig {
+            fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct IncludeVisitor;
+
+                impl<'de> de::Visitor<'de> for IncludeVisitor {
+                    type Value = RawIncludeConfig;
+
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("a config include path or table")
+                    }
+
+                    fn visit_str<E: de::Error>(self, path: &str) -> Result<Self::Value, E> {
+                        self.visit_string(path.to_owned())
+                    }
+
+                    fn visit_string<E: de::Error>(self, path: String) -> Result<Self::Value, E> {
+                        Ok(RawIncludeConfig::Simple(path))
+                    }
+
+                    fn visit_map<M: de::MapAccess<'de>>(
+                        self,
+                        map: M,
+                    ) -> Result<Self::Value, M::Error> {
+                        DetailedIncludeConfig::deserialize(de::value::MapAccessDeserializer::new(
+                            map,
+                        ))
+                        .map(RawIncludeConfig::Detailed)
+                    }
+                }
+
+                deserializer.deserialize_any(IncludeVisitor)
+            }
+        }
+
+        let Value { val, definition } = Value::<RawIncludeConfig>::deserialize(deserializer)?;
+        Ok(match val {
+            RawIncludeConfig::Simple(val) => {
+                Self::Simple(ConfigParentRelativePath::new(Value { val, definition }))
+            }
+            RawIncludeConfig::Detailed(include) => Self::Detailed(include),
+        })
+    }
+}
+
+impl IncludeConfig {
+    pub fn into_detailed(self) -> DetailedIncludeConfig {
+        match self {
+            Self::Simple(path) => DetailedIncludeConfig {
+                path,
+                optional: false,
+            },
+            Self::Detailed(include) => include,
+        }
+    }
+}
+
+/// Represents a config-include value in the configuration.
+#[cfg_attr(feature = "unstable-schema", derive(schemars::JsonSchema))]
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct DetailedIncludeConfig {
+    pub path: ConfigParentRelativePath,
+    /// Whether this include is optional (missing files are silently ignored)
+    #[serde(default)]
+    pub optional: bool,
+}
+
+impl DetailedIncludeConfig {
+    /// Resolves the absolute path for this include.
+    ///
+    /// For file based include,
+    /// it is relative to parent directory of the config file includes it.
+    /// For example, if `.cargo/config.toml has a `include = "foo.toml"`,
+    /// Cargo will load `.cargo/foo.toml`.
+    ///
+    /// For CLI based include (e.g., `--config 'include = "foo.toml"'`),
+    /// it is relative to the current working directory.
+    ///
+    /// Returns `None` if this is an optional include and the file doesn't exist.
+    /// Otherwise returns `Some(PathBuf)` with the absolute path.
+    pub fn resolve_path(&self, current_dir: &Path) -> Option<PathBuf> {
+        let abs_path = self.path.resolve(current_dir);
+        let abs_path = paths::normalize_path(&abs_path);
+
+        if self.optional && !abs_path.exists() {
+            tracing::info!(
+                "skipping optional include `{}` in `{}`:  file not found at `{}`",
+                self.path,
+                self.path.definition(),
+                abs_path.display(),
+            );
+            None
+        } else {
+            Some(abs_path)
+        }
+    }
+}
+
+pub type Aliases = BTreeMap<String, StringList>;
+
+#[cfg_attr(feature = "unstable-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct InstallConfig {
+    pub root: Option<ConfigRootRelativePath>,
+    pub profile: Option<ProfileName>,
 }
 
 pub type PatchDependency = cargo_util_schemas::manifest::TomlDependency<ConfigRootRelativePath>;
@@ -123,7 +253,7 @@ pub struct CargoNewConfig {
 
 #[cfg_attr(feature = "unstable-schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum VersionControl {
     Git,
     Hg,
@@ -210,6 +340,7 @@ pub struct DocConfig {
 #[cfg_attr(feature = "unstable-schema", derive(schemars::JsonSchema))]
 #[derive(Deserialize, Serialize, Debug)]
 #[serde(default)]
+#[serde(rename_all = "kebab-case")]
 pub struct RustdocExternMap {
     #[serde(deserialize_with = "default_crates_io_to_docs_rs")]
     /// * Key is the registry name in the configuration `[registries.<name>]`.
@@ -256,7 +387,7 @@ impl hash::Hash for RustdocExternMap {
 /// [1]: https://doc.rust-lang.org/nightly/cargo/reference/unstable.html#rustdoc-map
 #[cfg_attr(feature = "unstable-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Hash, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum RustdocExternMode {
     /// Use a local `file://` URL.
     Local,
@@ -633,7 +764,7 @@ pub enum BuildStdWhen {
 /// Valid values are "core", "alloc", "std", or an array of crate names
 #[cfg_attr(feature = "unstable-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum BuildStdCrates {
     Core,
     Alloc,
@@ -701,14 +832,14 @@ impl<'de> Deserialize<'de> for BuildTargetConfigInner {
 
 impl BuildTargetConfig {
     /// Gets values of `build.target` as a list of strings.
-    pub fn values(&self, cwd: &Path) -> Result<Vec<String>> {
+    pub fn values(&self, current_dir: &Path) -> Result<Vec<String>> {
         let map = |s: &String| {
             if s.ends_with(".json") {
                 // Path to a target specification file (in JSON).
                 // <https://doc.rust-lang.org/rustc/targets/custom.html>
                 self.inner
                     .definition
-                    .root(cwd)
+                    .root(current_dir)
                     .join(s)
                     .to_str()
                     .expect("must be utf-8 in toml")
@@ -814,6 +945,7 @@ pub struct TermConfig {
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct ProgressConfig {
+    #[cfg_attr(feature = "unstable-schema", serde(default))]
     pub when: ProgressWhen,
     pub width: Option<usize>,
     /// Communicate progress status with a terminal
@@ -885,6 +1017,7 @@ impl<'de> Deserialize<'de> for EnvConfigValueInner {
         D: serde::Deserializer<'de>,
     {
         #[derive(Deserialize)]
+        #[serde(rename_all = "kebab-case")]
         struct WithOptions {
             value: ConfigRootRelativePath,
             #[serde(default)]
@@ -958,7 +1091,7 @@ impl EnvConfigValue {
     ///
     /// If `relative = true`,
     /// the value is interpreted as a [`ConfigRootRelativePath`]-like path.
-    pub fn resolve<'a>(&'a self, cwd: &Path) -> Cow<'a, OsStr> {
+    pub fn resolve<'a>(&'a self, current_dir: &Path) -> Cow<'a, OsStr> {
         match self.inner {
             EnvConfigValueInner::Simple(ref s) => Cow::Borrowed(OsStr::new(s.as_str())),
             EnvConfigValueInner::WithOptions {
@@ -967,7 +1100,7 @@ impl EnvConfigValue {
                 ..
             } => {
                 if relative {
-                    let p = value.resolve(cwd);
+                    let p = value.resolve(current_dir);
                     Cow::Owned(p.into_os_string())
                 } else {
                     Cow::Borrowed(OsStr::new(value.as_str()))
@@ -1101,9 +1234,9 @@ impl ConfigRootRelativePath {
     ///
     /// This will always return an absolute path where it's relative to the
     /// location for configuration for this value.
-    pub fn resolve(&self, cwd: &Path) -> PathBuf {
+    pub fn resolve(&self, current_dir: &Path) -> PathBuf {
         let value = self.as_value();
-        value.definition.root(cwd).join(&value.val)
+        value.definition.root(current_dir).join(&value.val)
     }
 }
 
@@ -1116,11 +1249,11 @@ impl ConfigRootRelativeProgramPath {
     /// Values which don't look like a filesystem path (don't contain `/` or
     /// `\`) will be returned as-is, and everything else will fall through to an
     /// absolute path.
-    pub fn resolve(&self, cwd: &Path) -> PathBuf {
+    pub fn resolve(&self, current_dir: &Path) -> PathBuf {
         let value = self.as_str();
         let is_path = value.contains('/') || (cfg!(windows) && value.contains('\\'));
         if is_path {
-            self.definition().root(cwd).join(value)
+            self.definition().root(current_dir).join(value)
         } else {
             // A pathless name.
             PathBuf::from(value)
@@ -1137,7 +1270,7 @@ impl ConfigRootRelativePathTemplate {
     /// string replacement.
     pub fn resolve(
         &self,
-        cwd: &Path,
+        current_dir: &Path,
         replacements: impl IntoIterator<Item = (impl AsRef<str>, impl AsRef<str>)>,
     ) -> Result<PathBuf, ResolveTemplateError> {
         let path = self.as_value();
@@ -1170,7 +1303,7 @@ impl ConfigRootRelativePathTemplate {
             });
         }
 
-        Ok(path.definition.root(cwd).join(&value))
+        Ok(path.definition.root(current_dir).join(&value))
     }
 }
 
@@ -1199,9 +1332,9 @@ impl ConfigParentRelativePath {
     ///
     /// This will always return an absolute path where it's relative to the
     /// location for configuration for this value.
-    pub fn resolve(&self, cwd: &Path) -> PathBuf {
+    pub fn resolve(&self, current_dir: &Path) -> PathBuf {
         let value = self.as_value();
-        value.definition.parent(cwd).join(&value.val)
+        value.definition.parent(current_dir).join(&value.val)
     }
 }
 
@@ -1288,10 +1421,22 @@ impl PathAndArgs {
 /// ```
 #[cfg_attr(feature = "unstable-schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "unstable-schema", schemars(extend("type" = ["array", "string"])))]
-#[derive(Debug, Deserialize, Serialize, Clone)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, Clone)]
 pub struct StringList(Vec<String>);
 
 impl StringList {
+    pub fn new(list: Vec<String>) -> Self {
+        Self(list)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    pub fn into_inner(self) -> Vec<String> {
+        self.0
+    }
+
     pub fn as_slice(&self) -> &[String] {
         &self.0
     }

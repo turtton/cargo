@@ -1,6 +1,5 @@
 //! Tests for config settings.
 
-use cargo_util::collections::HashMap;
 use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::fs;
@@ -8,7 +7,6 @@ use std::io;
 use std::os;
 use std::path::{Path, PathBuf};
 
-use crate::prelude::*;
 use cargo::CargoResult;
 use cargo::context::RegistryConfig;
 use cargo::context::Value;
@@ -18,10 +16,13 @@ use cargo::workspace::features::{GitFeatures, GitoxideFeatures};
 use cargo_test_support::compare::assert_e2e;
 use cargo_test_support::str;
 use cargo_test_support::{paths, project, project_in_home, symlink_supported, t};
+use cargo_util::collections::HashMap;
 use cargo_util_schemas::manifest::TomlTrimPaths;
 use cargo_util_schemas::manifest::{self as cargo_toml, TomlDebugInfo, VecStringOrBool as VSOB};
 use cargo_util_terminal::Shell;
 use serde::Deserialize;
+
+use crate::prelude::*;
 
 /// Helper for constructing a `GlobalContext` object.
 pub struct GlobalContextBuilder {
@@ -39,8 +40,8 @@ impl GlobalContextBuilder {
             env: HashMap::default(),
             unstable: Vec::new(),
             config_args: Vec::new(),
-            root: None,
             cwd: None,
+            root: None,
             enable_nightly_features: false,
         }
     }
@@ -1739,15 +1740,15 @@ known-hosts = [
         .unwrap();
     assert_eq!(kh.len(), 4);
     assert_eq!(kh[0].val, "example.com ...");
-    assert_eq!(kh[0].definition, Definition::Path(root_path.clone()));
+    assert_eq!(kh[0].definition, Definition::path(root_path.clone()));
     assert_eq!(kh[1].val, "example.net ...");
-    assert_eq!(kh[1].definition, Definition::Path(root_path.clone()));
+    assert_eq!(kh[1].definition, Definition::path(root_path.clone()));
     assert_eq!(kh[2].val, "example.org ...");
-    assert_eq!(kh[2].definition, Definition::Path(foo_path.clone()));
+    assert_eq!(kh[2].definition, Definition::path(foo_path.clone()));
     assert_eq!(kh[3].val, "env-example");
     assert_eq!(
         kh[3].definition,
-        Definition::Environment("CARGO_NET_SSH_KNOWN_HOSTS".to_string())
+        Definition::environment("CARGO_NET_SSH_KNOWN_HOSTS".to_string())
     );
 }
 
@@ -1968,7 +1969,7 @@ fn git_features() {
 error in environment variable `CARGO_UNSTABLE_GIT`: could not load config key `unstable.git`
 
 Caused by:
-  unstable 'git' only takes `shallow-index` and `shallow-deps` as valid inputs
+  unstable 'git' only takes `shallow-index`, `shallow-deps`, `checkout`, `resolve-ref` as valid inputs
 "#]],
     );
 
@@ -1980,6 +1981,8 @@ Caused by:
         Some(GitFeatures {
             shallow_index: false,
             shallow_deps: true,
+            checkout: false,
+            resolve_ref: false,
         }),
     ));
 
@@ -2024,6 +2027,8 @@ git = 'shallow-index'
         Some(GitFeatures {
             shallow_index: true,
             shallow_deps: false,
+            checkout: false,
+            resolve_ref: false,
         }),
     ));
 
@@ -2531,7 +2536,7 @@ fn nested_array() {
     let nested = gctx
         .get::<Vec<Value<Vec<Value<i32>>>>>(["nested_ints"])
         .unwrap();
-    let def = Definition::Path(root_path);
+    let def = Definition::path(root_path);
     assert_eq!(
         nested,
         vec![
@@ -2564,9 +2569,9 @@ fn nested_array() {
             Value {
                 val: vec![Value {
                     val: 5,
-                    definition: Definition::Cli(None),
+                    definition: Definition::cli(None),
                 },],
-                definition: Definition::Cli(None),
+                definition: Definition::cli(None),
             },
         ]
     );
@@ -2643,26 +2648,26 @@ fn mixed_type_array() {
             val: vec![
                 Value {
                     val: T { x: 1 },
-                    definition: Definition::Path(root_path.clone()),
+                    definition: Definition::path(root_path.clone()),
                 },
                 Value {
                     val: B(true),
-                    definition: Definition::Path(foo_path.clone()),
+                    definition: Definition::path(foo_path.clone()),
                 },
                 Value {
                     val: L(vec![false]),
-                    definition: Definition::Path(foo_path.clone()),
+                    definition: Definition::path(foo_path.clone()),
                 },
                 Value {
                     val: S("hello".into()),
-                    definition: Definition::Environment("CARGO_A".into()),
+                    definition: Definition::environment("CARGO_A".into()),
                 },
                 Value {
                     val: I(123),
-                    definition: Definition::Cli(None),
+                    definition: Definition::cli(None),
                 },
             ],
-            definition: Definition::Cli(None),
+            definition: Definition::cli(None),
         }
     );
 }
@@ -2672,13 +2677,12 @@ fn config_symlink_home_duplicate_load() {
     // Test that when CARGO_HOME is accessed via a symlink that points to a directory
     // already in the config search path, the config file is not loaded twice.
 
-    use cargo_test_support::basic_manifest;
-
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
-
     #[cfg(windows)]
     use std::os::windows::fs::symlink_dir as symlink;
+
+    use cargo_test_support::basic_manifest;
 
     let p = project()
         .file("Cargo.toml", &basic_manifest("foo", "0.1.0"))

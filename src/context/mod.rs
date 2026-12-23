@@ -65,7 +65,6 @@
 //! read the environment variable due to ambiguity. (See `ConfigMapAccess` for
 //! more details.)
 
-use cargo_util::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -75,7 +74,21 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
+use anyhow::{Context as _, anyhow, bail, format_err};
+use cargo_credential::Secret;
+use cargo_util::collections::{HashMap, HashSet};
+use cargo_util::paths;
+use cargo_util_schemas::manifest::RegistryName;
+use cargo_util_terminal::{Shell, Verbosity};
+use itertools::Itertools;
+use jiff::Timestamp;
+use url::Url;
+
 use self::ConfigValue as CV;
+use crate::compiler::shared_storage;
+use crate::config::ConfigLoader;
+use crate::config::ConfigReader;
+use crate::config::Env;
 use crate::ops::RegistryCredentialConfig;
 use crate::sources::CRATES_IO_INDEX;
 use crate::sources::CRATES_IO_REGISTRY;
@@ -83,30 +96,16 @@ use crate::util::OnceExt as _;
 use crate::util::VersionReqMatchMode;
 use crate::util::cache_lock::{CacheLock, CacheLockMode, CacheLocker};
 use crate::util::errors::CargoResult;
-use crate::util::network::http::{HandleConfiguration, configure_http_handle, http_handle};
+use crate::util::network::http::HandleConfiguration;
 use crate::util::network::http_async;
 use crate::util::{CanonicalUrl, closest_msg, internal};
 use crate::util::{Filesystem, IntoUrl, IntoUrlWithBase, Rustc};
 use crate::workspace::global_cache_tracker::{DeferredGlobalLastUse, GlobalCacheTracker};
 use crate::workspace::{CliUnstable, SourceId, Workspace, WorkspaceRootConfig, features};
 
-use anyhow::{Context as _, anyhow, bail, format_err};
-use cargo_credential::Secret;
-use cargo_util::paths;
-use cargo_util_schemas::manifest::RegistryName;
-use cargo_util_terminal::{Shell, Verbosity};
-use curl::easy::Easy;
-use itertools::Itertools;
-use jiff::Timestamp;
-use url::Url;
-
 pub use crate::config::{
-    ConfigError, ConfigKey, ConfigStore, ConfigValue, Definition, DefinitionKind, OptValue, Value,
+    ConfigError, ConfigKey, ConfigStore, ConfigValue, Definition, OptValue, Scope, Value,
 };
-use crate::config::{ConfigReader, Env, MergePriority};
-
-mod loader;
-use loader::ConfigLoader;
 
 mod target;
 pub use target::{TargetCfgConfig, TargetConfig};
@@ -149,7 +148,7 @@ pub struct CredentialCacheValue {
 #[derive(Debug)]
 pub struct GlobalContext {
     /// The location of the user's Cargo home directory. OS-dependent.
-    home_path: Filesystem,
+    cargo_home: Filesystem,
     /// Information about how to write messages to the shell
     shell: Mutex<Shell>,
     /// A collection of configuration options
@@ -183,8 +182,6 @@ pub struct GlobalContext {
     unstable_flags: CliUnstable,
     /// Cli flags of the form "-Z something"
     unstable_flags_cli: Option<Vec<String>>,
-    /// A handle on curl easy mode for http calls
-    easy: OnceLock<Mutex<Easy>>,
     /// Cache of the `SourceId` for crates.io
     crates_io_source_id: OnceLock<SourceId>,
     /// If false, don't cache `rustc --version --verbose` invocations
@@ -251,7 +248,7 @@ impl GlobalContext {
     ///
     /// This does only minimal initialization. In particular, it does not load
     /// any config files from disk. Those will be loaded lazily as-needed.
-    pub fn new(mut shell: Shell, cwd: PathBuf, homedir: PathBuf) -> GlobalContext {
+    pub fn new(mut shell: Shell, cwd: PathBuf, cargo_home: PathBuf) -> GlobalContext {
         static GLOBAL_JOBSERVER: LazyLock<CargoResult<Option<jobserver::Client>>> = LazyLock::new(
             || {
                 use jobserver::FromEnvErrorKind;
@@ -311,13 +308,13 @@ impl GlobalContext {
         };
 
         GlobalContext {
-            home_path: Filesystem::new(homedir),
+            cargo_home: Filesystem::new(cargo_home),
             shell: Mutex::new(shell),
-            cwd,
-            search_stop_path: None,
             config: Default::default(),
             credentials_config: Default::default(),
             cli_config: None,
+            cwd,
+            search_stop_path: None,
             cargo_exe: Default::default(),
             rustdoc: Default::default(),
             extra_verbose: false,
@@ -327,7 +324,6 @@ impl GlobalContext {
             jobserver,
             unstable_flags: CliUnstable::default(),
             unstable_flags_cli: None,
-            easy: Default::default(),
             crates_io_source_id: Default::default(),
             cache_rustc_info,
             invocation_instant: Instant::now(),
@@ -362,35 +358,33 @@ impl GlobalContext {
         let shell = Shell::new();
         let cwd =
             env::current_dir().context("couldn't get the current directory of the process")?;
-        let homedir = homedir(&cwd).ok_or_else(|| {
-            anyhow!(
-                "Cargo couldn't find your home directory. \
-                 This probably means that $HOME was not set."
-            )
-        })?;
-        Ok(GlobalContext::new(shell, cwd, homedir))
+        let cargo_home = cargo_home(&cwd)?;
+        Ok(GlobalContext::new(shell, cwd, cargo_home))
     }
 
     /// Gets the user's Cargo home directory (OS-dependent).
-    pub fn home(&self) -> &Filesystem {
-        &self.home_path
+    pub fn cargo_home(&self) -> &Filesystem {
+        &self.cargo_home
     }
 
     /// Returns a path to display to the user with the location of their home
     /// config file (to only be used for displaying a diagnostics suggestion,
     /// such as recommending where to add a config value).
     pub fn diagnostic_home_config(&self) -> String {
-        let home = self.home_path.as_path_unlocked();
-        let path = match self.config_loader().get_file_path(home, "config", false) {
+        let cargo_home = self.cargo_home.as_path_unlocked();
+        let path = match self
+            .config_loader()
+            .get_file_path(cargo_home, "config", false)
+        {
             Ok(Some(existing_path)) => existing_path,
-            _ => home.join("config.toml"),
+            _ => cargo_home.join("config.toml"),
         };
         path.to_string_lossy().to_string()
     }
 
     /// Gets the Cargo Git directory (`<cargo_home>/git`).
     pub fn git_path(&self) -> Filesystem {
-        self.home_path.join("git")
+        self.cargo_home.join("git")
     }
 
     /// Gets the directory of code sources Cargo checkouts from Git bare repos
@@ -407,7 +401,7 @@ impl GlobalContext {
 
     /// Gets the Cargo base directory for all registry information (`<cargo_home>/registry`).
     pub fn registry_base_path(&self) -> Filesystem {
-        self.home_path.join("registry")
+        self.cargo_home.join("registry")
     }
 
     /// Gets the Cargo registry index directory (`<cargo_home>/registry/index`).
@@ -473,7 +467,7 @@ impl GlobalContext {
             wrapper,
             rustc_workspace_wrapper,
             &self
-                .home()
+                .cargo_home()
                 .join("bin")
                 .join("rustc")
                 .into_path_unlocked()
@@ -659,15 +653,10 @@ impl GlobalContext {
     pub fn reload_cwd(&mut self) -> CargoResult<()> {
         let cwd =
             env::current_dir().context("couldn't get the current directory of the process")?;
-        let homedir = homedir(&cwd).ok_or_else(|| {
-            anyhow!(
-                "Cargo couldn't find your home directory. \
-                 This probably means that $HOME was not set."
-            )
-        })?;
+        let cargo_home = cargo_home(&cwd)?;
 
         self.cwd = cwd;
-        self.home_path = Filesystem::new(homedir);
+        self.cargo_home = Filesystem::new(cargo_home);
         self.reload_rooted_at(self.cwd.clone())?;
         Ok(())
     }
@@ -675,7 +664,7 @@ impl GlobalContext {
     /// Reloads on-disk configuration values, starting at the given path and
     /// walking up its ancestors.
     pub fn reload_rooted_at<P: AsRef<Path>>(&mut self, path: P) -> CargoResult<()> {
-        let mut layers = self.config_loader().load_unmerged_from(path.as_ref())?;
+        let mut layers = self.config_loader().load_layers(path.as_ref())?;
         layers.push(self.cli_args_to_config()?);
         let config =
             ConfigStore::from_layers(layers).context("could not load Cargo configuration")?;
@@ -755,7 +744,7 @@ impl GlobalContext {
             ),
             (
                 "{cargo-cache-home}",
-                self.home()
+                self.cargo_home()
                     .as_path_unlocked()
                     .to_str()
                     .context("cargo home was not valid utf-8")?
@@ -823,6 +812,19 @@ impl GlobalContext {
             .config(self.config()?)
             .env(&self.env)
             .unstable_advanced_env(self.cli_unstable().advanced_env))
+    }
+
+    pub fn shared_storage_dir(&self) -> Option<PathBuf> {
+        if !self.cli_unstable().shared_object_storage {
+            return None;
+        }
+
+        return Some(
+            self.cargo_home
+                .as_path_unlocked()
+                .join("storage")
+                .join(shared_storage::VERSION),
+        );
     }
 
     pub(crate) fn get_cv_with_env(&self, key: &ConfigKey) -> CargoResult<Option<CV>> {
@@ -1038,23 +1040,19 @@ impl GlobalContext {
 
     /// Loads configuration from the filesystem.
     pub fn load_config(&self) -> CargoResult<ConfigStore> {
-        let layers = self.config_loader().load_unmerged_from(&self.cwd)?;
+        let layers = self.config_loader().load_layers(&self.cwd)?;
         ConfigStore::from_layers(layers).context("could not load Cargo configuration")
     }
 
     /// Parses the CLI config args and returns them as a table.
     pub(crate) fn cli_args_to_config(&self) -> CargoResult<ConfigStore> {
         let cli_args = self.cli_config.as_deref().unwrap_or_default();
-        self.config_loader().load_cli_args(cli_args)
+        self.config_loader().load_cli_args_layer(cli_args)
     }
 
     pub(crate) fn config_loader(&self) -> ConfigLoader<'_> {
-        ConfigLoader::new(
-            &self.shell,
-            &self.cwd,
-            self.home_path.as_path_unlocked(),
-            self.search_stop_path.as_deref(),
-        )
+        ConfigLoader::new(&self.shell, &self.cwd, self.cargo_home.as_path_unlocked())
+            .search_stop_path(self.search_stop_path.as_deref())
     }
 
     /// Gets the index for a registry.
@@ -1213,19 +1211,6 @@ impl GlobalContext {
 
     pub fn jobserver_from_env(&self) -> Option<&jobserver::Client> {
         self.jobserver
-    }
-
-    pub fn http(&self) -> CargoResult<&Mutex<Easy>> {
-        let http = self
-            .easy
-            .try_borrow_with(|| http_handle(self).map(Into::into))?;
-        {
-            let mut http = http.lock().unwrap();
-            http.reset();
-            let timeout = configure_http_handle(self, &mut http)?;
-            timeout.configure(&mut http)?;
-        }
-        Ok(http)
     }
 
     pub fn http_async(&self) -> CargoResult<&http_async::Client> {
@@ -1415,7 +1400,7 @@ impl GlobalContext {
             "package cache lock is not currently held, Cargo forgot to call \
              `acquire_package_cache_lock` before we got to this stack frame",
         );
-        assert!(ret.starts_with(self.home_path.as_path_unlocked()));
+        assert!(ret.starts_with(self.cargo_home.as_path_unlocked()));
         ret
     }
 
@@ -1752,13 +1737,17 @@ fn git_common_dir(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-pub fn homedir(cwd: &Path) -> Option<PathBuf> {
-    ::home::cargo_home_with_cwd(cwd)
-        .ok()
-        // https://github.com/rust-lang/cargo/issues/15981
-        // This is so everything shares one spelling and
-        // isn't incorrectly seen as distinct.
-        .map(|home| paths::normalize_path(&home))
+pub fn cargo_home(cwd: &Path) -> CargoResult<PathBuf> {
+    let cargo_home = ::home::cargo_home_with_cwd(cwd).map_err(|_| {
+        anyhow!(
+            "Cargo couldn't find your home directory. \
+             This probably means that $HOME was not set."
+        )
+    })?;
+    // https://github.com/rust-lang/cargo/issues/15981
+    // This is so everything shares one spelling and
+    // isn't incorrectly seen as distinct.
+    Ok(paths::normalize_path(&cargo_home))
 }
 
 pub fn save_credentials(
@@ -1778,10 +1767,10 @@ pub fn save_credentials(
     // If 'credentials' exists, write to that for backward compatibility reasons.
     // Otherwise write to 'credentials.toml'. There's no need to print the
     // warning here, because it would already be printed at load time.
-    let home_path = gctx.home_path.clone().into_path_unlocked();
+    let cargo_home = gctx.cargo_home.clone().into_path_unlocked();
     let filename = match gctx
         .config_loader()
-        .get_file_path(&home_path, "credentials", false)?
+        .get_file_path(&cargo_home, "credentials", false)?
     {
         Some(path) => match path.file_name() {
             Some(filename) => Path::new(filename).to_owned(),
@@ -1791,8 +1780,8 @@ pub fn save_credentials(
     };
 
     let mut file = {
-        gctx.home_path.create_dir()?;
-        gctx.home_path
+        gctx.cargo_home.create_dir()?;
+        gctx.cargo_home
             .open_rw_exclusive_create(filename, gctx, "credentials' config file")?
     };
 
@@ -1819,7 +1808,7 @@ pub fn save_credentials(
     if let Some(token) = token {
         // login
 
-        let path_def = Definition::Path(file.path().to_path_buf());
+        let path_def = Definition::path(file.path().to_path_buf());
         let (key, mut value) = match token {
             RegistryCredentialConfig::Token(token) => {
                 // login with token
@@ -1842,7 +1831,7 @@ pub fn save_credentials(
         if registry.is_some() {
             if let Some(table) = toml.remove("registries") {
                 let v = CV::from_toml(path_def, table)?;
-                value.merge(v, MergePriority::Definition)?;
+                value.merge(v)?;
             }
         }
         toml.insert(key, value.into_toml());

@@ -2,15 +2,14 @@ use std::fmt;
 use std::str::FromStr;
 use std::sync::Mutex;
 
+use ConfigValue as CV;
 use anyhow::{Result, anyhow, bail};
+use cargo_util::collections::HashMap;
 use cargo_util_terminal::Shell;
 
 use super::de::Deserializer;
 use super::{ConfigError, OptValue, Value};
 use crate::{ConfigKey, ConfigStore, ConfigValue, Definition, Env, is_nonmergeable_list};
-use cargo_util::collections::HashMap;
-
-use ConfigValue as CV;
 
 /// Reads configuration values from the loaded store and the environment.
 #[derive(Clone, Copy)]
@@ -104,11 +103,12 @@ impl ConfigReader<'_> {
             return Ok(cv);
         }
         let env = self.env.get_str(key.as_env_key());
-        let env_def = Definition::Environment(key.as_env_key().to_string());
         let use_env = match (&cv, env) {
             // Lists are always merged.
             (Some(CV::List(..)), Some(_)) => true,
-            (Some(cv), Some(_)) => env_def.is_higher_priority(cv.definition()),
+            (Some(cv), Some(_)) => {
+                crate::Scope::Environment.is_higher_priority(cv.definition().scope())
+            }
             (None, Some(_)) => true,
             _ => false,
         };
@@ -121,6 +121,7 @@ impl ConfigReader<'_> {
         // map type, this should implement a starts_with check (similar to how
         // ConfigMapAccess does).
         let env = env.unwrap();
+        let env_def = Definition::environment(key.as_env_key().to_string());
         if env == "true" {
             Ok(Some(CV::Boolean(true, env_def)))
         } else if env == "false" {
@@ -220,7 +221,7 @@ impl ConfigReader<'_> {
             return Ok(());
         };
 
-        let env_def = Definition::Environment(key.as_env_key().to_string());
+        let env_def = Definition::environment(key.as_env_key().to_string());
 
         if is_nonmergeable_list(&key) {
             assert!(
@@ -282,7 +283,7 @@ impl ConfigReader<'_> {
     {
         match self.env.get_str(key.as_env_key()) {
             Some(value) => {
-                let definition = Definition::Environment(key.as_env_key().to_string());
+                let definition = Definition::environment(key.as_env_key().to_string());
                 Ok(Some(Value {
                     val: value
                         .parse()

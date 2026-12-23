@@ -16,7 +16,6 @@
 //! graph of [`Unit`]s, which capture these properties.
 
 use cargo_util::collections::{HashMap, HashSet};
-
 use cargo_util_schemas::core::CrateType;
 use std::cell::RefCell;
 
@@ -135,8 +134,7 @@ pub fn build_unit_dependencies<'a, 'gctx>(
         interner,
         scrape_units,
         dev_dependency_edges: HashSet::default(),
-        shared_deps: ws.gctx().cli_unstable().build_dir_new_layout
-            && ws.gctx().cli_unstable().fine_grain_locking
+        shared_deps: ws.gctx().cli_unstable().fine_grain_locking
             && ws.shared_deps_dir().is_some()
             && ws.gctx().get_env_os("CARGO_CHECK_SHARED_DEPS") != Some("0".as_ref()),
         shareable: RefCell::default(),

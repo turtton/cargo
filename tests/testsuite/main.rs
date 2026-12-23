@@ -14,7 +14,6 @@ mod build;
 mod build_analysis;
 mod build_dir;
 mod build_dir_fine_grain_locking;
-mod build_dir_legacy;
 mod build_script;
 mod build_script_env;
 mod build_script_extra_link_arg;
@@ -75,7 +74,6 @@ mod cfg;
 mod check;
 mod check_cfg;
 mod clean;
-mod clean_legacy_layout;
 mod collisions;
 mod compile_time_deps;
 mod completions;
@@ -190,6 +188,7 @@ mod rustup;
 mod sbom;
 mod script;
 mod search;
+mod shared_storage;
 mod shell_quoting;
 mod source_replacement;
 mod ssh;
@@ -213,9 +212,10 @@ mod yank;
 use crate::prelude::*;
 
 pub mod prelude {
+    pub use cargo_test_support::prelude::*;
+
     pub use crate::utils::ext::CargoCommandExt;
     pub use crate::utils::ext::CargoProjectExt;
-    pub use cargo_test_support::prelude::*;
 }
 
 #[cargo_test]
