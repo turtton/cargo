@@ -183,6 +183,8 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
     /// [`ops::cargo_compile`]: crate::ops::cargo_compile
     #[tracing::instrument(skip_all)]
     pub fn compile(mut self, exec: &Arc<dyn Executor>) -> CargoResult<Compilation<'gctx>> {
+        // Before `prepare_units`, so that a refused build creates nothing.
+        super::build_dir_gc::preflight(&self)?;
         let build_start = std::time::SystemTime::now();
         // A shared lock is held during the duration of the build since rustc
         // needs to read from the `src` cache, and we don't want other

@@ -853,6 +853,111 @@ fn target_dir_cannot_be_moved() {
     assert!(!p.root().join("target/debug/build").exists());
 }
 
+fn has_project_build_dir() -> bool {
+    fs::read_dir(paths::cargo_home().join("targets")).is_ok_and(|entries| {
+        entries
+            .map(|e| e.unwrap().file_name())
+            .any(|name| name.to_str().unwrap().starts_with("foo-"))
+    })
+}
+
+#[cargo_test]
+fn preflight_refuses_to_build_without_free_space() {
+    let p = project().file("src/lib.rs", "").build();
+
+    fork_cargo(&p, "check")
+        .env("CARGO_BUILD_GC_MIN_FREE", "1000000 GiB")
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[ERROR] not enough free disk space to build: [..] available on [..] (build.gc.min-free [..]; builds stop below half of it)
+
+"#]])
+        .run();
+
+    assert!(!has_project_build_dir());
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn preflight_warns_when_free_space_is_low() {
+    use std::os::unix::ffi::OsStrExt;
+
+    // The disk of the build-dir, which does not exist yet.
+    let root = std::ffi::CString::new(paths::root().as_os_str().as_bytes()).unwrap();
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `root` is NUL-terminated and `stat` is written on success.
+    assert_eq!(
+        unsafe { libc::statvfs(root.as_ptr(), stat.as_mut_ptr()) },
+        0
+    );
+    // SAFETY: `statvfs` succeeded.
+    let stat = unsafe { stat.assume_init() };
+    let available = stat.f_bavail as u64 * stat.f_frsize as u64;
+    // Above what is free, with half of it well below.
+    let min_free = (available + available / 2).to_string();
+
+    let p = project().file("src/lib.rs", "").build();
+    fork_cargo(&p, "check")
+        .env("CARGO_BUILD_GC_MIN_FREE", &min_free)
+        .with_stderr_data(str![[r#"
+[WARNING] low disk space: [..] available on [..] (build.gc.min-free [..])
+[CHECKING] foo v0.0.1 ([ROOT]/foo)
+[FINISHED] `dev` profile [..]
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn preflight_can_be_disabled_and_ignores_gc_enabled() {
+    let p = project().file("src/lib.rs", "").build();
+
+    fork_cargo(&p, "check")
+        .env("CARGO_BUILD_GC_MIN_FREE", "none")
+        .with_stderr_data(str![[r#"
+[CHECKING] foo v0.0.1 ([ROOT]/foo)
+[FINISHED] `dev` profile [..]
+
+"#]])
+        .run();
+    // Turning the collector off does not turn the check off.
+    fork_cargo(&p, "check")
+        .env("CARGO_BUILD_GC_ENABLED", "false")
+        .env("CARGO_BUILD_GC_MIN_FREE", "1000000 GiB")
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[ERROR] not enough free disk space to build: [..]
+
+"#]])
+        .run();
+    // Opting out of the fork's defaults does.
+    p.cargo("check")
+        .env("CARGO_BUILD_GC_MIN_FREE", "1000000 GiB")
+        .with_stderr_data(str![[r#"
+[CHECKING] foo v0.0.1 ([ROOT]/foo)
+[FINISHED] `dev` profile [..]
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn preflight_rejects_an_invalid_min_free() {
+    let p = project().file("src/lib.rs", "").build();
+
+    fork_cargo(&p, "check")
+        .env("CARGO_BUILD_GC_MIN_FREE", "abc")
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[ERROR] invalid config option `build.gc.min-free`
+
+Caused by:
+  invalid size `abc`, expected a number with an optional B, kB, MB, GB, kiB, MiB, or GiB suffix
+
+"#]])
+        .run();
+}
+
 #[cargo_test]
 fn gc_keeps_two_incremental_dirs_per_crate() {
     let p = project().file("src/main.rs", "fn main() {}").build();

@@ -694,6 +694,11 @@ pub struct BuildDirGcConfig {
     pub projects_max_size: Option<String>,
     /// How often to scan the build-dir: `"always"`, `"never"`, or a span.
     pub frequency: Option<String>,
+    /// A build warns when the disk of the build-dir has less free space than
+    /// this, and does not start below half of it. Defaults to 5% of the disk,
+    /// at most 100 GiB; `"none"` disables the check. Applies even when
+    /// `enabled` is false.
+    pub min_free: Option<String>,
 }
 
 /// Metrics collection for build analysis.

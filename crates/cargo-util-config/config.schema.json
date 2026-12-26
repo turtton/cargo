@@ -671,6 +671,13 @@
             "string",
             "null"
           ]
+        },
+        "min-free": {
+          "description": "A build warns when the disk of the build-dir has less free space than\nthis, and does not start below half of it. Defaults to 5% of the disk,\nat most 100 GiB; `\"none\"` disables the check. Applies even when\n`enabled` is false.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     },
