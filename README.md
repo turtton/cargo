@@ -267,6 +267,11 @@ directories (2.3 GB and 0.4 GB) plus the shared dependencies (2.2 GB).
   stock Cargo writes, once nothing has written to them for an hour and no
   build holds the profile's `.cargo-build-lock`. Nothing a
   running build has locked is removed.
+- **It checks free space before a build.** When the disk of the build
+  directory has less than `build.gc.min-free` available (5% of the disk, at
+  most 100 GiB, unless set), a build warns; below half of it, the build does
+  not start. Nothing is removed by this check, and it applies even with
+  `enabled = false`.
 - **No duplicate object files on macOS.** Debuggers and backtraces read the
   objects inside each rlib, so the loose copies rustc leaves beside it are
   removed.
@@ -294,6 +299,7 @@ max-unused = "1 day"
 shared-max-unused = "7 days"  # shared dependencies and idle projects
 frequency = "1 hour"  # or "always", "never"
 enabled = true
+# min-free = "100 GiB"  # default: 5% of the disk, at most 100 GiB; or "none"
 ```
 
 `CARGO_SHARED_DEPS=0` keeps dependencies in the project's build directory;

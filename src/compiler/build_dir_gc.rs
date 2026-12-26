@@ -75,12 +75,16 @@
 //! Removing anything else is always safe: at worst it is rebuilt. Only the
 //! new build-dir layout is handled.
 //!
+//! Before a build, [`preflight`] warns, or refuses to start it, when the disk
+//! of the build-dir is short of `build.gc.min-free`. It removes nothing.
+//!
 //! [`Workspace::shared_deps_dir`]: crate::workspace::Workspace::shared_deps_dir
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use anyhow::Context as _;
 use cargo_util::paths;
 use filetime::FileTime;
 use tracing::debug;
@@ -121,6 +125,8 @@ const DEFAULT_PROJECTS_MAX_SIZE: u64 = 50 * 1024 * 1024 * 1024;
 const RECENT_PROJECT: Duration = Duration::from_secs(6 * 60 * 60);
 /// The most free space a collection keeps on the disk, see [`min_free_space`].
 const MAX_MIN_FREE_SPACE: u64 = 20 * 1024 * 1024 * 1024;
+/// The most free space [`preflight`] asks for unless `build.gc.min-free` is set.
+const PREFLIGHT_MAX_MIN_FREE: u64 = 100 * 1024 * 1024 * 1024;
 /// How long the target-dir directories of another Cargo must be left alone
 /// before they are removed, so that a build running with it is not disturbed.
 const FOREIGN_OUTPUTS_MAX_UNUSED: Duration = Duration::from_secs(60 * 60);
@@ -220,6 +226,71 @@ impl GcSettings {
             frequency,
         }))
     }
+}
+
+/// Runs before a build writes anything: warns while the disk of the build-dir
+/// has less than `build.gc.min-free` available, and fails below half of it.
+/// Independent of `build.gc.enabled`. Free space that cannot be read does not
+/// stop the build.
+pub fn preflight(build_runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
+    let gctx = build_runner.bcx.gctx;
+    if features::is_fork_defaults_opt_out() {
+        return Ok(());
+    }
+    let configured = gctx.build_config()?.gc.as_ref();
+    let min_free = match configured.and_then(|gc| gc.min_free.as_deref()) {
+        Some("none") => return Ok(()),
+        Some(s) => Some(parse_human_size(s).context("invalid config option `build.gc.min-free`")?),
+        None => None,
+    };
+    let build_dir = build_runner.bcx.ws.build_dir().into_path_unlocked();
+    // The build-dir of a first build does not exist yet.
+    let Some(path) = build_dir.ancestors().find(|path| path.exists()) else {
+        return Ok(());
+    };
+    let Some((available, total)) = disk_space(path) else {
+        return Ok(());
+    };
+    let min_free = min_free.unwrap_or_else(|| preflight_min_free(total));
+    let shortage = format!(
+        "{:.1} available on {} (build.gc.min-free {:.1}",
+        HumanBytes(available),
+        path.display(),
+        HumanBytes(min_free),
+    );
+    match free_space(available, min_free) {
+        FreeSpace::Enough => {}
+        FreeSpace::Low => gctx.shell().warn(format!("low disk space: {shortage})"))?,
+        FreeSpace::TooLow => anyhow::bail!(
+            "not enough free disk space to build: {shortage}; builds stop below half of it)"
+        ),
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq)]
+enum FreeSpace {
+    Enough,
+    /// Less than `build.gc.min-free`.
+    Low,
+    /// Less than half of `build.gc.min-free`.
+    TooLow,
+}
+
+fn free_space(available: u64, min_free: u64) -> FreeSpace {
+    if available < min_free / 2 {
+        FreeSpace::TooLow
+    } else if available < min_free {
+        FreeSpace::Low
+    } else {
+        FreeSpace::Enough
+    }
+}
+
+/// `build.gc.min-free` when not set: 5% of the disk, at most
+/// [`PREFLIGHT_MAX_MIN_FREE`].
+fn preflight_min_free(disk_size: u64) -> u64 {
+    (disk_size / 20).min(PREFLIGHT_MAX_MIN_FREE)
 }
 
 /// Runs after a successful build. Never fails the build: problems are
@@ -1417,6 +1488,20 @@ fn touch(path: &Path, time: FileTime) -> CargoResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preflight_free_space_thresholds() {
+        assert_eq!(free_space(100, 100), FreeSpace::Enough);
+        assert_eq!(free_space(99, 100), FreeSpace::Low);
+        assert_eq!(free_space(50, 100), FreeSpace::Low);
+        assert_eq!(free_space(49, 100), FreeSpace::TooLow);
+        assert_eq!(free_space(0, 0), FreeSpace::Enough);
+
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(preflight_min_free(1000 * GIB), 50 * GIB);
+        assert_eq!(preflight_min_free(2000 * GIB), 100 * GIB);
+        assert_eq!(preflight_min_free(3600 * GIB), 100 * GIB);
+    }
 
     #[test]
     fn legacy_unit_dirs() {
