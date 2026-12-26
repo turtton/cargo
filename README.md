@@ -277,7 +277,10 @@ directories (2.3 GB and 0.4 GB) plus the shared dependencies (2.2 GB).
   removed.
 - **Worktrees build at the same time.** Fine-grained locking is on. When two
   builds need the same dependency at once, one compiles it and the other
-  reuses the result, showing `Blocking` while it waits.
+  reuses the result, showing `Blocking` while it waits. Rarely, a build stops
+  with an error containing `retry the build`: another build rebuilt a
+  dependency after this one checked it, and running the same command again
+  recovers.
 - **Less debug info in dev builds.** Line tables for workspace members, none
   for dependencies. A `debug` setting in your profile still wins.
 - **Metadata stored once on nightly.** An rlib normally carries a copy of its
