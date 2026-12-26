@@ -407,6 +407,16 @@ fn native_command(p: &Project, target: &str) -> Command {
         .build_command()
 }
 
+fn probe_command(p: &Project, args: &str, target: &str, inv_mode: &str) -> Command {
+    p.cargo(args)
+        .arg("-Zfine-grain-locking")
+        .arg("--target-dir")
+        .arg(target)
+        .masquerade_as_nightly_cargo(&["fine grain locking"])
+        .env("INV_MODE", inv_mode)
+        .build_command()
+}
+
 fn writer_fixture(custom: bool, shared: &Path) -> Project {
     let build = if custom {
         "build = 'build.rs'"
@@ -742,6 +752,73 @@ fn queued_probe_rechecks_bound_checkout_marker() {
 #[cargo_test]
 fn queued_probe_rechecks_unverified_checkout_marker() {
     queued_probe_rechecks_checkout_marker("unverified");
+}
+
+/// The A build must stop instead of linking the `probe` that another build made
+/// from B's inputs, and running it again must recover.
+fn assert_stopped_then_recovers(p: &Project, exit: Exit) {
+    assert!(!exit.status.success(), "{exit:?}");
+    for text in [
+        "changed after this build checked it",
+        "package `probe`",
+        "retry the build",
+    ] {
+        assert!(exit.stderr.contains(text), "{text}: {exit:?}");
+    }
+    let output = probe_command(p, "build -j2", "target-one", "A")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    run_binary(&p.root().join("target-one/debug/consumer"), b"A\n");
+}
+
+#[cargo_test]
+fn planned_dependency_recheck_after_waiting_for_writer() {
+    let mut controller = Controller::new();
+    let shared = paths::root().join("shared-build");
+    let p = writer_fixture(false, &shared);
+    // Build `probe` alone, so that `consumer` is still dirty below.
+    let output = probe_command(&p, "build -j2 -p probe", "target-one", "A")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let writer = controller.spawn(probe_command(&p, "build -j2 -p probe", "target-two", "B"));
+    let writing = controller.until(writer.pid, "WriterAcquired", "probe", "compile");
+    // Planning `consumer` reads `probe` while it is still A's, then waits.
+    let planner = controller.spawn(probe_command(&p, "build -j2", "target-one", "A"));
+    let waiting = controller.until(planner.pid, "WaitingWriter", "probe", "compile");
+    assert_eq!(writing.lock(), waiting.lock());
+    writing.resume(0);
+    success(writer.wait(&mut controller));
+    waiting.resume(0);
+    let exit = planner.wait(&mut controller);
+    assert!(!exit.status.success(), "{exit:?}");
+    // Nothing was built from the outdated check.
+    assert!(!p.root().join("target-one/debug/consumer").exists());
+    assert_stopped_then_recovers(&p, exit);
+}
+
+#[cargo_test]
+fn planned_dependency_recheck_without_waiting() {
+    let mut controller = Controller::new();
+    let shared = paths::root().join("shared-build");
+    let p = writer_fixture(false, &shared);
+    let output = probe_command(&p, "build -j2", "target-one", "A")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let planner = controller.spawn(probe_command(&p, "build -j2", "target-one", "A"));
+    // `consumer` is locked and `probe` memoized, but not yet locked.
+    let planned = controller.until(planner.pid, "PlanningFresh", "consumer", "compile");
+    let writer = controller.spawn(probe_command(&p, "build -j2 -p probe", "target-two", "B"));
+    success(writer.wait(&mut controller));
+    planned.resume(0);
+    let pid = planner.pid;
+    let exit = planner.wait(&mut controller);
+    assert!(!controller.history.iter().any(|event| event["pid"] == pid
+        && event["package"] == "probe"
+        && event["phase"] == "WaitingWriter"));
+    assert_stopped_then_recovers(&p, exit);
 }
 
 fn fork_command(p: &Project, cwd: &Path, home: &Path, args: &str, mode: &str) -> Command {

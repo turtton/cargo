@@ -413,6 +413,7 @@ use super::Unit;
 use super::UnitIndex;
 use super::Work;
 use super::custom_build::BuildDeps;
+use crate::compiler::locking::describe_unit;
 use crate::compiler::shared_units::Reuse;
 use crate::compiler::unit_graph::UnitDep;
 use crate::config::Env;
@@ -472,6 +473,12 @@ pub fn prepare_target(
 
     debug!("fingerprint at: {}", loc.display());
 
+    // compile() takes this unit's shared lock under the same condition. A
+    // fingerprint memoized before this call (by a dependent's planning) was
+    // therefore read without it.
+    let planned_unlocked =
+        bcx.gctx.cli_unstable().fine_grain_locking && build_runner.fingerprints.contains_key(unit);
+
     // Figure out if this unit is up to date. After calculating the fingerprint
     // compare it to an old version, if any, and attempt to print diagnostic
     // information about failed comparisons to aid in debugging.
@@ -485,6 +492,15 @@ pub fn prepare_target(
         FingerprintComparison::Fresh => None,
         FingerprintComparison::Dirty { reason } => Some(reason),
     };
+
+    // Another Cargo may have rebuilt the unit between that unlocked read and
+    // the lock. Dependents were planned against the old state, so stop here.
+    if planned_unlocked
+        && dirty_reason.is_none()
+        && !PreparedFreshnessProbe::new(build_runner, unit, force)?.recheck_planned()?
+    {
+        return Err(changed_after_planning(build_runner, unit));
+    }
 
     if let Some(logger) = bcx.logger {
         let index = bcx.unit_to_index[unit];
@@ -572,6 +588,15 @@ pub fn prepare_target(
     };
 
     Ok(Job::new_dirty(write_fingerprint, dirty_reason))
+}
+
+fn changed_after_planning(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> anyhow::Error {
+    format_err!(
+        "{} changed after this build checked it; another build sharing the build directory \
+         probably rebuilt it at the same time. Nothing was built from the outdated check; \
+         retry the build (run the same command again) to continue",
+        describe_unit(build_runner, unit)
+    )
 }
 
 /// Dependency edge information for fingerprints. This is generated for each
@@ -723,6 +748,14 @@ impl FsStatus {
             | FsStatus::StaleDependency { .. }
             | FsStatus::StaleDepFingerprint { .. } => false,
         }
+    }
+
+    /// Whether both are up to date as of the same invocation.
+    fn same_up_to_date_mtime(&self, other: &FsStatus) -> bool {
+        matches!(
+            (self, other),
+            (FsStatus::UpToDate { mtime: a }, FsStatus::UpToDate { mtime: b }) if a == b
+        )
     }
 }
 
@@ -931,6 +964,20 @@ impl FreshnessEnvironment {
     }
 }
 
+/// What a [`PreparedFreshnessProbe`] is asked to establish.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProbeMode {
+    /// With the writer gate held: may the completed output be reused instead of
+    /// compiling? Honors `force` and requires finalized dependencies.
+    Reuse,
+    /// Is what this writer has just written on disk?
+    Written,
+    /// With the unit's shared lock held during planning: is the disk still what
+    /// planning memoized? Dependencies have not run yet, and each is checked
+    /// under its own lock. Changes nothing in memory.
+    Planned,
+}
+
 /// An owned, repeatable freshness check. Never carries a BuildRunner or a
 /// borrowed GlobalContext to a worker. Every call discards filesystem caches.
 pub(super) struct PreparedFreshnessProbe {
@@ -1074,12 +1121,18 @@ impl PreparedFreshnessProbe {
         if !matches!(self.completion, Completion::Reusable) {
             return Ok(false);
         }
-        self.check(true)
+        self.check(ProbeMode::Reuse)
+    }
+
+    /// Whether a unit that planning found fresh still is, now that its shared
+    /// lock is held. See [`ProbeMode::Planned`].
+    pub fn recheck_planned(&self) -> CargoResult<bool> {
+        self.check(ProbeMode::Planned)
     }
 
     pub fn verify_written(&self) -> CargoResult<bool> {
         let outputs = match &self.completion {
-            Completion::Reusable => return self.check(false),
+            Completion::Reusable => return self.check(ProbeMode::Written),
             Completion::SourcesModified => &self.fingerprint.outputs,
             Completion::Command(outputs) => outputs,
         };
@@ -1107,17 +1160,20 @@ impl PreparedFreshnessProbe {
         Ok(true)
     }
 
-    fn check(&self, reuse: bool) -> CargoResult<bool> {
-        if reuse && self.force {
+    fn check(&self, mode: ProbeMode) -> CargoResult<bool> {
+        if mode == ProbeMode::Reuse && self.force {
             return Ok(false);
         }
-        if reuse && !self.fingerprint.dependencies_completed() {
+        if mode == ProbeMode::Reuse && !self.fingerprint.dependencies_completed() {
             return Ok(false);
         }
         let Some(on_disk) = read_completed_fingerprint(&self.loc)? else {
             return Ok(false);
         };
-        let mut fingerprint = self.fingerprint.execution_snapshot()?;
+        let mut fingerprint = match mode {
+            ProbeMode::Reuse | ProbeMode::Written => self.fingerprint.execution_snapshot()?,
+            ProbeMode::Planned => self.fingerprint.planning_snapshot(),
+        };
         if let Some(custom) = &self.custom {
             let deps = match custom.deps() {
                 Ok(deps) => deps,
@@ -1175,6 +1231,14 @@ impl PreparedFreshnessProbe {
         )?;
         let fresh =
             fingerprint.fs_status.up_to_date() && on_disk == util::to_hex(fingerprint.hash_u64());
+        if mode == ProbeMode::Planned {
+            // A rebuild from other inputs can leave the hash unchanged, but
+            // not the invocation timestamp dependents were compared with.
+            return Ok(fresh
+                && fingerprint
+                    .fs_status
+                    .same_up_to_date_mtime(&self.fingerprint.fs_status));
+        }
         if fresh {
             *self.fingerprint.local.lock().unwrap() = fingerprint.local.into_inner().unwrap();
             self.fingerprint.clear_memoized();
@@ -1205,6 +1269,12 @@ impl Fingerprint {
     /// diamond-shaped dependency graphs must not expand exponentially.
     fn execution_snapshot(&self) -> CargoResult<Self> {
         self.execution_snapshot_inner(&mut HashMap::default())
+    }
+
+    /// This unit over the same dependency states its dependents were planned
+    /// against, ready for a new filesystem check.
+    fn planning_snapshot(&self) -> Self {
+        self.snapshot_with(self.deps.clone())
     }
 
     /// The status of this unit's own outputs on disk right now, for dependents
@@ -1255,7 +1325,12 @@ impl Fingerprint {
             dep.fingerprint = Arc::new(snapshot);
             cache.insert(key, Arc::clone(&dep.fingerprint));
         }
-        Ok(Self {
+        Ok(self.snapshot_with(deps))
+    }
+
+    /// A copy over `deps` whose filesystem has not been checked yet.
+    fn snapshot_with(&self, deps: Vec<DepFingerprint>) -> Self {
+        Self {
             rustc: self.rustc,
             features: self.features.clone(),
             declared_features: self.declared_features.clone(),
@@ -1273,7 +1348,7 @@ impl Fingerprint {
             outputs: self.outputs.clone(),
             timestamp_file: self.timestamp_file.clone(),
             completed: AtomicBool::new(self.completed.load(Ordering::Acquire)),
-        })
+        }
     }
 }
 
