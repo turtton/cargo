@@ -39,6 +39,19 @@ struct UnitEntry {
     writer_owned: AtomicBool,
 }
 
+/// How lock messages and errors name a unit.
+pub(in crate::compiler) fn describe_unit(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+) -> String {
+    format!(
+        "package `{}` target `{}` unit `{}`",
+        unit.pkg.name(),
+        unit.target.name(),
+        build_runner.files().unit_hash(unit)
+    )
+}
+
 /// Retains readers and GC protection until all scoped workers have finished.
 pub struct LockManager {
     units: Mutex<HashMap<PathBuf, Arc<UnitEntry>>>,
@@ -114,12 +127,7 @@ impl LockManager {
                 )));
             }
         }
-        let description = format!(
-            "package `{}` target `{}` unit `{}`",
-            unit.pkg.name(),
-            unit.target.name(),
-            build_runner.files().unit_hash(unit)
-        );
+        let description = describe_unit(build_runner, unit);
         let fs = Filesystem::new(path.clone());
         let mut announced = false;
         let file = loop {
