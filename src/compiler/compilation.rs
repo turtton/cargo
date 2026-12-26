@@ -15,7 +15,7 @@ use crate::compiler::CompileTarget;
 use crate::compiler::RustdocFingerprint;
 use crate::compiler::apply_env_config;
 use crate::compiler::{CompileKind, Unit, UnitHash};
-use crate::util::{CargoResult, GlobalContext};
+use crate::util::{CargoResult, FileLock, GlobalContext};
 use crate::workspace::Package;
 
 /// Represents the kind of process we are creating.
@@ -141,6 +141,11 @@ pub struct Compilation<'gctx> {
 
     /// The total number of lint warnings emitted by the compilation.
     pub lint_warning_count: usize,
+
+    /// Shared locks that keep `build.gc` off the units of this build while
+    /// their outputs may still be run. Empty outside early-release mode (see
+    /// [`crate::compiler::locking`]).
+    pub(super) _gc_pins: Vec<FileLock>,
 }
 
 impl<'gctx> Compilation<'gctx> {
@@ -210,6 +215,7 @@ impl<'gctx> Compilation<'gctx> {
             runners,
             linkers,
             lint_warning_count: 0,
+            _gc_pins: Vec::new(),
         })
     }
 

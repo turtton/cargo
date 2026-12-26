@@ -69,11 +69,26 @@
 //! are removed once nothing has written to them for an hour: this Cargo never
 //! uses them, so nothing else would remove them.
 //!
+//! # Order within one run
+//!
+//! 1. After every successful build, whatever `frequency` is, the units of
+//!    path packages that this build superseded are removed.
+//! 2. Then each build-dir that is due (the workspace's, then the shared one):
+//!    in the shared one first the superseded variants of each package, then in
+//!    both stale incremental dirs, then units past `max-unused`, oldest first,
+//!    then least recently used ones while over the size limit.
+//!
 //! Units of the current build are never removed, nor are units another Cargo
 //! holds a lock on (`-Zfine-grain-locking` keeps a shared lock on every unit
 //! a build uses), nor incremental dirs a running rustc has locked.
 //! Removing anything else is always safe: at worst it is rebuilt. Only the
 //! new build-dir layout is handled.
+//!
+//! While a build holds a package's GC lock, no unit of that package is
+//! removed. In early-release mode (see [`super::locking`]) a build instead
+//! pins the units it uses until its command ends, tests included, so the
+//! other units of the package can be collected meanwhile. Without that mode
+//! nothing protects the units a command runs after its build has finished.
 //!
 //! Before a build, [`preflight`] warns, or refuses to start it, when the disk
 //! of the build-dir is short of `build.gc.min-free`. It removes nothing.
@@ -1287,7 +1302,7 @@ fn remove(path: &Path, removed: &mut Removed) -> CargoResult<u64> {
         }
     }
     // Held until the directory is gone.
-    let mut _locks = Vec::new();
+    let mut _locks = ReverseDrop(Vec::new());
     for lock_file in lock_files {
         let file = match fs::File::open(&lock_file) {
             Ok(file) => file,
@@ -1297,7 +1312,7 @@ fn remove(path: &Path, removed: &mut Removed) -> CargoResult<u64> {
             Err(e) => return Err(e.into()),
         };
         match flock::try_lock_exclusive(&file) {
-            Ok(()) => _locks.push(file),
+            Ok(()) => _locks.0.push(file),
             Err(fs::TryLockError::WouldBlock) => {
                 debug!("build.gc skipping {}: in use", path.display());
                 return Ok(0);
@@ -1325,6 +1340,19 @@ fn remove(path: &Path, removed: &mut Removed) -> CargoResult<u64> {
     removed.count += 1;
     removed.bytes += size;
     Ok(size)
+}
+
+/// Drops the locks in the reverse order of acquisition. A builder that gets a
+/// unit's writer gate fails if `.lock` is still held, so the gate, which was
+/// taken first, has to be released after it.
+struct ReverseDrop<T>(Vec<T>);
+
+impl<T> Drop for ReverseDrop<T> {
+    fn drop(&mut self) {
+        while let Some(lock) = self.0.pop() {
+            drop(lock);
+        }
+    }
 }
 
 /// Removes unused dangling `--out-dir` symlinks, retaining lock-file inodes.
@@ -1488,6 +1516,7 @@ fn touch(path: &Path, time: FileTime) -> CargoResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compiler::locking::PIN_LOCK_FILE;
 
     #[test]
     fn preflight_free_space_thresholds() {
@@ -1501,6 +1530,46 @@ mod tests {
         assert_eq!(preflight_min_free(1000 * GIB), 50 * GIB);
         assert_eq!(preflight_min_free(2000 * GIB), 100 * GIB);
         assert_eq!(preflight_min_free(3600 * GIB), 100 * GIB);
+    }
+
+    #[test]
+    fn locks_are_released_last_first() {
+        struct Release<'a>(u32, &'a std::cell::RefCell<Vec<u32>>);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.1.borrow_mut().push(self.0);
+            }
+        }
+        let released = std::cell::RefCell::new(Vec::new());
+        drop(ReverseDrop(vec![
+            Release(1, &released),
+            Release(2, &released),
+            Release(3, &released),
+        ]));
+        assert_eq!(*released.borrow(), [3, 2, 1]);
+    }
+
+    #[test]
+    fn gc_skips_a_pinned_unit_until_the_pin_is_released() {
+        let tmp = tempfile::tempdir().unwrap();
+        let unit = tmp.path().join("debug/build/foo/0123456789abcdef");
+        fs::create_dir_all(&unit).unwrap();
+        let pin = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(unit.join(PIN_LOCK_FILE))
+            .unwrap();
+        flock::lock_shared(&pin).unwrap();
+        let mut removed = Removed::default();
+        remove(&unit, &mut removed).unwrap();
+        assert!(unit.is_dir());
+        assert_eq!(removed.count, 0);
+        drop(pin);
+        remove(&unit, &mut removed).unwrap();
+        assert!(!unit.exists());
+        assert_eq!(removed.count, 1);
     }
 
     #[test]

@@ -23,7 +23,7 @@ use super::unit_graph::UnitDep;
 use super::unused_deps::UnusedDepState;
 use super::{BuildContext, Compilation, CompileKind, CompileMode, Executor, FileFlavor};
 use crate::compiler::compilation::{self, UnitOutput};
-use crate::compiler::locking::LockManager;
+use crate::compiler::locking::{LockManager, early_release_mode};
 use crate::compiler::{self, Unit, UserIntent, artifact};
 use crate::util::cache_lock::CacheLockMode;
 use crate::util::errors::CargoResult;
@@ -148,7 +148,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             metadata_for_doc_units: HashMap::default(),
             failed_scrape_units: Arc::new(Mutex::new(HashSet::default())),
             unused_dep_state: UnusedDepState::new(bcx),
-            lock_manager: Arc::new(LockManager::new()),
+            lock_manager: Arc::new(LockManager::new(early_release_mode(bcx.gctx))),
             shared_units: None,
             object_storage_outputs: BTreeSet::new(),
         })
@@ -331,6 +331,8 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                     .insert(dir.clone().into_path_buf());
             }
         }
+        // Tests and doctests use these units after this build is over.
+        self.compilation._gc_pins = self.lock_manager.take_pins();
         Ok(self.compilation)
     }
 
