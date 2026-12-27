@@ -1315,7 +1315,22 @@ fn clones_of_one_remote_share_a_build_dir() {
 
 #[cargo_test]
 fn gc_preserves_queued_units_in_another_worktree() {
+    queued_units_in_another_worktree(false);
+}
+
+#[cargo_test]
+fn gc_preserves_queued_units_in_another_worktree_with_early_release() {
+    queued_units_in_another_worktree(true);
+}
+
+fn queued_units_in_another_worktree(early_release: bool) {
     use std::process::{Child, Command, Output, Stdio};
+
+    if early_release {
+        let targets = paths::cargo_home().join("targets");
+        fs::create_dir_all(&targets).unwrap();
+        fs::write(targets.join(".cargo-gc-early-release"), "").unwrap();
+    }
 
     struct Build {
         child: Option<Child>,

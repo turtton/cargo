@@ -82,7 +82,7 @@ Check which cargo is active:
 
 ```console
 $ cargo -V
-cargo 1.101.0 (ea4e34c28 2026-10-29) (turtton/cargo 0.103.0-9-turtton.7, https://github.com/turtton/cargo)
+cargo 1.101.0 (ea4e34c28 2026-10-29) (turtton/cargo 0.103.0-9-turtton.9, https://github.com/turtton/cargo)
 ```
 
 `cargo +nightly` and `rust-toolchain.toml` keep working when rustup is
@@ -133,7 +133,7 @@ Linux one in two ways that matter at run time:
 
 No workflow creates a GitHub release or publishes a site: the upstream release
 and website workflows were removed. A release is a `v<TURTTON_VERSION>` tag
-(for example `v0.103.0-9-turtton.7`) that the maintainer pushes by hand.
+(for example `v0.103.0-9-turtton.9`) that the maintainer pushes by hand.
 
 ## Results
 
@@ -267,6 +267,25 @@ directories (2.3 GB and 0.4 GB) plus the shared dependencies (2.2 GB).
   stock Cargo writes, once nothing has written to them for an hour and no
   build holds the profile's `.cargo-build-lock`. Nothing a
   running build has locked is removed.
+- **Order of a collection.** After every successful build, whatever
+  `frequency` is, the units of your crates that the build superseded are
+  removed. Then, for each build directory that is due: superseded variants of
+  shared dependencies, stale incremental caches, units unused for too long
+  (oldest first), and the least recently used ones while over the size limit.
+- **Early release (opt-in).** By default a build protects every package it
+  uses, so no unit of that package can be collected while it runs, and nothing
+  protects what a command runs after the build. With the file
+  `~/.cargo/targets/.cargo-gc-early-release` present when Cargo starts, a build
+  protects only the units it uses, lets the other units of those packages be
+  collected, and keeps its own until the command ends, `cargo test` and
+  doctests included. **Create the file only when every Cargo that uses that
+  directory is 0.103.0-9-turtton.9 or later, and every build that started
+  without the file has ended:** other Cargos ignore these protections and can
+  lose units they are using. Likewise, delete it only after the builds that
+  started with it have ended. Still unprotected in this mode: tests run after Cargo has exited (for
+  example by `cargo nextest`), `cargo clean -p`, and the removal of a whole
+  idle project. A `Blocking waiting for writer` line may appear briefly while a
+  collection looks at a unit.
 - **It checks free space before a build.** When the disk of the build
   directory has less than `build.gc.min-free` available (5% of the disk, at
   most 100 GiB, unless set), a build warns; below half of it, the build does

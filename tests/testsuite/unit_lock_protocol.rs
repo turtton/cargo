@@ -388,7 +388,7 @@ fn lock_paths(root: &Path) -> Vec<PathBuf> {
         if entry.file_type().is_file()
             && matches!(
                 entry.file_name().to_str(),
-                Some(".lock" | ".cargo-unit-write-lock" | ".cargo-gc-lock")
+                Some(".lock" | ".cargo-unit-write-lock" | ".cargo-gc-lock" | ".cargo-gc-pin.lock")
             )
         {
             paths.push(entry.into_path());
@@ -1181,9 +1181,21 @@ fn out_link_gc_only_removes_unused_dangling_links_and_retains_lock_inodes() {
 
 #[cargo_test]
 fn package_gc_protection_precedes_creation_of_new_unit_outputs() {
+    new_unit_outputs_survive_gc(false);
+}
+
+#[cargo_test]
+fn package_gc_protection_precedes_creation_of_new_unit_outputs_with_early_release() {
+    new_unit_outputs_survive_gc(true);
+}
+
+fn new_unit_outputs_survive_gc(early_release: bool) {
     let (p, _, gc) = abba_fixture();
     let mut controller = Controller::new();
     let home = controller.dir.path().join("home");
+    if early_release {
+        enable_early_release(&home);
+    }
     let builder = controller.spawn(fork_command(
         &p,
         &p.root(),
@@ -1203,6 +1215,406 @@ fn package_gc_protection_precedes_creation_of_new_unit_outputs() {
     first.resume(0);
     success(builder.wait(&mut controller));
     run_binary(&p.bin("consumer-b"), b"A A\n");
+}
+
+// Early-release mode: the marker lets a build give up its package GC locks once
+// it has pinned its units.
+
+fn early_release_marker(home: &Path) -> PathBuf {
+    home.join("targets/.cargo-gc-early-release")
+}
+
+fn enable_early_release(home: &Path) {
+    fs::create_dir_all(home.join("targets")).unwrap();
+    fs::write(early_release_marker(home), "").unwrap();
+}
+
+/// A release build of an unrelated package in another worktree that collects
+/// everything it may, run to completion.
+fn collect_everything(
+    controller: &mut Controller,
+    p: &Project,
+    gc: &Path,
+    home: &Path,
+    pkg_dir: &Path,
+) {
+    // `<build-dir>/debug/build/<pkg>`
+    let ran = pkg_dir.ancestors().nth(3).unwrap().join(".cargo-gc-last");
+    let _ = fs::remove_file(&ran);
+    let mut command = fork_command(p, gc, home, "build --release -p gc-driver", "GC");
+    command
+        .env("CARGO_BUILD_GC_FREQUENCY", "always")
+        .env("CARGO_BUILD_GC_MAX_UNUSED", "0 seconds")
+        .env("CARGO_BUILD_GC_MAX_SIZE", "0");
+    let exit = controller.spawn(command).wait(controller);
+    assert!(
+        !exit.stderr.contains("failed to clean the build directory"),
+        "{exit:?}"
+    );
+    success(exit);
+    assert!(ran.is_file(), "the collector did not run");
+}
+
+fn tree_bytes(dir: &Path) -> u64 {
+    walkdir::WalkDir::new(dir)
+        .into_iter()
+        .map(Result::unwrap)
+        .filter(|entry| entry.file_type().is_file())
+        .map(|entry| entry.metadata().unwrap().len())
+        .sum()
+}
+
+/// Builds `consumer-b`, then changes its dependency `a`, so that the unit of
+/// `a` it just built is superseded. Returns that unit's directory.
+fn superseded_unit_of_a(controller: &mut Controller, p: &Project, home: &Path) -> PathBuf {
+    let mut command = fork_command(p, &p.root(), home, "build -p consumer-b -j1", "A");
+    command.env("CARGO_BUILD_GC_FREQUENCY", "never");
+    let seed = controller.spawn(command);
+    let ready = controller.until(seed.pid, "ReadyToRun", "a", "compile");
+    let v1 = ready.lock().parent().unwrap().to_path_buf();
+    ready.resume(0);
+    success(seed.wait(controller));
+    p.change_file("a/src/lib.rs", "pub fn mode() -> &'static str { \"v2\" }");
+    v1
+}
+
+fn rebuild_of_a(p: &Project, home: &Path) -> Command {
+    let mut command = fork_command(p, &p.root(), home, "build -p consumer-b -j1", "A");
+    command.env("CARGO_BUILD_GC_FREQUENCY", "never");
+    command
+}
+
+#[cargo_test]
+fn gc_keeps_superseded_units_of_a_package_being_built() {
+    gc_beside_a_build_of_a_new_variant(false, true);
+}
+
+#[cargo_test]
+fn early_release_lets_gc_collect_superseded_units_of_a_package_being_built() {
+    gc_beside_a_build_of_a_new_variant(true, true);
+}
+
+#[cargo_test]
+fn early_release_pins_units_with_gc_disabled() {
+    gc_beside_a_build_of_a_new_variant(true, false);
+}
+
+fn gc_beside_a_build_of_a_new_variant(early_release: bool, gc_enabled: bool) {
+    let (p, _, gc) = abba_fixture();
+    let mut controller = Controller::new();
+    let home = controller.dir.path().join("home");
+    if early_release {
+        enable_early_release(&home);
+    }
+    let v1 = superseded_unit_of_a(&mut controller, &p, &home);
+    let pkg = v1.parent().unwrap();
+    let mut command = rebuild_of_a(&p, &home);
+    if !gc_enabled {
+        command.env("CARGO_BUILD_GC_ENABLED", "false");
+    }
+    let builder = controller.spawn(command);
+    let ready = controller.until(builder.pid, "ReadyToRun", "a", "compile");
+    let v2 = ready.lock().parent().unwrap().to_path_buf();
+    assert_ne!(v1, v2);
+    observer(&pkg.join(".cargo-gc-lock"), !early_release);
+    let pin = v2.join(".cargo-gc-pin.lock");
+    if early_release {
+        observer(&pin, true);
+    } else {
+        assert!(!pin.exists());
+    }
+    let before = tree_bytes(pkg);
+    let superseded = tree_bytes(&v1);
+    assert!(superseded > 0);
+
+    collect_everything(&mut controller, &p, &gc, &home, pkg);
+    // Observed before the builder resumes: it removes superseded units itself
+    // once it is done.
+    assert!(v2.is_dir());
+    assert_eq!(v1.is_dir(), !early_release);
+    if early_release {
+        assert_eq!(tree_bytes(pkg), before - superseded);
+    }
+    ready.resume(0);
+    success(builder.wait(&mut controller));
+    run_binary(&p.bin("consumer-b"), b"v2 A\n");
+}
+
+/// The test stands in for a collector that has locked everything up to `.lock`
+/// of the new unit of `a` and not yet reached its pin, while the builder is
+/// about to take the writer gate.
+fn writer_meets_a_collector(early_release: bool, keep_gate: bool) {
+    let (p, _, gc) = abba_fixture();
+    let mut controller = Controller::new();
+    let home = controller.dir.path().join("home");
+    if early_release {
+        enable_early_release(&home);
+    }
+    let v1 = superseded_unit_of_a(&mut controller, &p, &home);
+    let pkg = v1.parent().unwrap().to_path_buf();
+    let builder = controller.spawn(rebuild_of_a(&p, &home));
+    let pid = builder.pid;
+    if early_release {
+        let released = controller.until(pid, "PackageGcReleasedEarly", "a", "compile");
+        let mut units = fs::read_dir(&pkg)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_dir() && *path != v1);
+        let v2 = units.next().unwrap();
+        assert_eq!(units.next(), None);
+        observer(&v2.join(".cargo-gc-pin.lock"), true);
+        observer(&pkg.join(".cargo-gc-lock"), false);
+        let gate = v2.join(".cargo-unit-write-lock");
+        assert!(gate.is_file());
+        if !keep_gate {
+            fs::remove_file(gate).unwrap();
+        }
+        released.resume(0);
+    }
+    let ready = controller.until(pid, "ReadyToRun", "a", "compile");
+    let v2 = ready.lock().parent().unwrap().to_path_buf();
+
+    if !early_release {
+        // The collector cannot even start on this package.
+        observer(&pkg.join(".cargo-gc-lock"), true);
+        collect_everything(&mut controller, &p, &gc, &home, &pkg);
+        assert!(v1.is_dir() && v2.is_dir());
+        ready.resume(0);
+        success(builder.wait(&mut controller));
+        run_binary(&p.bin("consumer-b"), b"v2 A\n");
+        return;
+    }
+
+    // The order of `remove` in the collector.
+    let package = hold_exclusive(&pkg.join(".cargo-gc-lock"));
+    let gate = keep_gate.then(|| hold_exclusive(&v2.join(".cargo-unit-write-lock")));
+    let unit = hold_exclusive(&v2.join(".lock"));
+    observer(&v2.join(".cargo-gc-pin.lock"), true);
+    ready.resume(0);
+
+    if !keep_gate {
+        // Without the gate file of the early release, the builder gets a new
+        // gate the collector never saw and cannot get the unit lock.
+        let exit = builder.wait(&mut controller);
+        assert!(!exit.status.success(), "{exit:?}");
+        assert!(
+            exit.stderr
+                .contains("cannot acquire shared unit lock while owning writer gate"),
+            "{exit:?}"
+        );
+        return;
+    }
+
+    let waiting = controller.until(pid, "WaitingWriter", "a", "compile");
+    assert!(
+        !controller
+            .history
+            .iter()
+            .any(|event| event["pid"] == pid && event["phase"] == "FatalConflict")
+    );
+    // The order `remove` releases in: the reverse of the one it locked in.
+    drop(unit);
+    drop(gate);
+    drop(package);
+
+    // The real collector now passes: it takes the superseded sibling and leaves
+    // the pinned unit.
+    collect_everything(&mut controller, &p, &gc, &home, &pkg);
+    assert!(!v1.exists());
+    for file in [".cargo-gc-pin.lock", ".cargo-unit-write-lock", ".lock"] {
+        assert!(v2.join(file).is_file(), "{file}");
+    }
+    waiting.resume(0);
+    success(builder.wait(&mut controller));
+    run_binary(&p.bin("consumer-b"), b"v2 A\n");
+}
+
+#[cargo_test]
+fn early_release_writer_waits_for_a_collector_holding_the_unit_lock() {
+    writer_meets_a_collector(true, true);
+}
+
+/// Control for the test above: it does detect the conflict the early creation
+/// of writer gates prevents.
+#[cargo_test]
+fn early_release_writer_conflicts_with_a_collector_without_a_gate_file() {
+    writer_meets_a_collector(true, false);
+}
+
+#[cargo_test]
+fn package_lock_keeps_a_collector_away_from_a_queued_writer() {
+    writer_meets_a_collector(false, true);
+}
+
+#[cargo_test]
+fn early_release_keeps_units_until_tests_and_doctests_have_run() {
+    let (p, _, gc) = abba_fixture();
+    p.change_file(
+        "aux/src/lib.rs",
+        r##"
+        /// ```
+        /// assert_eq!(aux::value(), "aux");
+        /// ```
+        pub fn value() -> &'static str { "aux" }
+
+        #[test]
+        fn waits_for_the_collector() {
+            use std::io::{BufRead, Write};
+            unsafe extern "C" { fn getppid() -> i32; }
+            let path = std::env::var_os("__CARGO_TEST_UNIT_LOCK_SOCKET").unwrap();
+            let mut socket = std::os::unix::net::UnixStream::connect(path).unwrap();
+            let owner = unsafe { getppid() };
+            writeln!(socket, r#"{{"pid":{owner},"phase":"TestRunning","package":"aux","mode":"test","target":"aux","lock":""}}"#).unwrap();
+            std::io::BufReader::new(socket).read_line(&mut String::new()).unwrap();
+        }
+        "##,
+    );
+    fs::create_dir_all(p.root().join("aux/tests")).unwrap();
+    fs::write(
+        p.root().join("aux/tests/t.rs"),
+        "#[test] fn links() { assert_eq!(aux::value(), \"aux\"); }",
+    )
+    .unwrap();
+    let mut controller = Controller::new();
+    let home = controller.dir.path().join("home");
+    enable_early_release(&home);
+    let mut command = fork_command(&p, &p.root(), &home, "test -p aux -j2", "A");
+    command.env("CARGO_BUILD_GC_FREQUENCY", "never");
+    let builder = controller.spawn(command);
+    let ready = controller.until(builder.pid, "ReadyToRun", "aux", "compile");
+    let pkg = ready
+        .lock()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    ready.resume(0);
+    // The build is over; the integration test and the doctest are still to run.
+    let running = controller.until(builder.pid, "TestRunning", "aux", "test");
+    collect_everything(&mut controller, &p, &gc, &home, &pkg);
+    running.resume(0);
+    let exit = builder.wait(&mut controller);
+    assert!(exit.stdout.contains("test links ... ok"), "{exit:?}");
+    assert!(exit.stderr.contains("Doc-tests aux"), "{exit:?}");
+    success(exit);
+}
+
+/// Without fine-grained locking the build holds the profile exclusively, so it
+/// is stopped in a build script and keeps its package locks.
+#[cargo_test]
+fn early_release_without_fine_grain_locking_keeps_package_locks() {
+    stop_without_fine_grain_locking(true);
+}
+
+#[cargo_test]
+fn no_gc_locks_without_fine_grain_locking() {
+    stop_without_fine_grain_locking(false);
+}
+
+fn stop_without_fine_grain_locking(early_release: bool) {
+    let (p, _, gc) = abba_fixture();
+    let mut controller = Controller::new();
+    let home = controller.dir.path().join("home");
+    if early_release {
+        enable_early_release(&home);
+    }
+    let mut command = fork_command(&p, &p.root(), &home, "build -p active -j1", "A");
+    command
+        .env("__CARGO_TEMPORARY_FINE_GRAIN_LOCKING_OPT_OUT", "1")
+        .env("CARGO_BUILD_GC_FREQUENCY", "never")
+        .env(
+            "__CARGO_TEST_ACTIVE_CHILD_SOCKET",
+            controller.dir.path().join("events"),
+        );
+    let builder = controller.spawn(command);
+    let running = controller.until(builder.pid, "ActiveChild", "active", "run-build-script");
+    let pkg = fs::read_dir(home.join("targets"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("debug/build/active"))
+        .find(|path| path.is_dir())
+        .unwrap();
+    let units: Vec<PathBuf> = fs::read_dir(&pkg)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_dir())
+        .collect();
+    // The build script, its run and the library.
+    assert_eq!(units.len(), 3, "{units:?}");
+    if early_release {
+        observer(&pkg.join(".cargo-gc-lock"), true);
+        for unit in &units {
+            observer(&unit.join(".cargo-gc-pin.lock"), true);
+        }
+        collect_everything(&mut controller, &p, &gc, &home, &pkg);
+        assert!(units.iter().all(|unit| unit.is_dir()));
+    } else {
+        // No collector runs here: nothing protects these units in this mode.
+        assert!(!pkg.join(".cargo-gc-lock").exists());
+        assert!(
+            units
+                .iter()
+                .all(|unit| !unit.join(".cargo-gc-pin.lock").exists())
+        );
+    }
+    assert!(
+        !controller
+            .history
+            .iter()
+            .any(|event| event["phase"] == "PackageGcReleasedEarly" && event["package"] == "active")
+    );
+    running.resume(0);
+    success(builder.wait(&mut controller));
+}
+
+#[cargo_test]
+fn early_release_mode_is_fixed_when_cargo_starts() {
+    let (p, wt, gc) = abba_fixture();
+    let mut controller = Controller::new();
+    let home = controller.dir.path().join("home");
+    enable_early_release(&home);
+    let mut command = fork_command(&p, &p.root(), &home, "build -p a -j1", "A");
+    command.env("CARGO_BUILD_GC_FREQUENCY", "never");
+    let first = controller.spawn(command);
+    let first_ready = controller.until(first.pid, "ReadyToRun", "a", "compile");
+    let a = first_ready.lock().parent().unwrap().to_path_buf();
+
+    fs::remove_file(early_release_marker(&home)).unwrap();
+    // Another worktree: the first build holds this one's artifact directory.
+    let mut command = fork_command(&p, &wt, &home, "build -p b -j1", "A");
+    command.env("CARGO_BUILD_GC_FREQUENCY", "never");
+    let second = controller.spawn(command);
+    let second_ready = controller.until(second.pid, "ReadyToRun", "b", "compile");
+    let b = second_ready.lock().parent().unwrap().to_path_buf();
+
+    observer(&a.parent().unwrap().join(".cargo-gc-lock"), false);
+    observer(&a.join(".cargo-gc-pin.lock"), true);
+    observer(&b.parent().unwrap().join(".cargo-gc-lock"), true);
+    assert!(!b.join(".cargo-gc-pin.lock").exists());
+    first_ready.resume(0);
+    second_ready.resume(0);
+    success(first.wait(&mut controller));
+    success(second.wait(&mut controller));
+
+    // The files an early-release build leaves do not keep a later GC away.
+    assert!(a.join(".cargo-gc-pin.lock").is_file());
+    assert!(a.join(".cargo-unit-write-lock").is_file());
+    collect_everything(&mut controller, &p, &gc, &home, a.parent().unwrap());
+    assert!(!a.exists() && !b.exists());
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "this stands in for a collector's OS locks independently of Cargo guards"
+)]
+fn hold_exclusive(path: &Path) -> File {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    file.try_lock().unwrap();
+    file
 }
 
 fn abba_fixture() -> (Project, PathBuf, PathBuf) {
