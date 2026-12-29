@@ -3202,8 +3202,10 @@ echo "requester=${CARGO_FORK_GC_PIN_REQUESTER-unset}"
             let owner = Owner::new();
             let mut command = pins.no_run(&pins.p.root(), "aux");
             hand_over(&mut command, &owner.identity());
-            let expected = pins.build(command).exit.status.code();
+            let built = pins.build(command);
+            let expected = built.exit.status.code();
             owner.exit();
+            released(&built.pin(), built.pid);
             for stage in ["close_range", "fcntl"] {
                 let owner = Owner::new();
                 let mut command = pins.no_run(&pins.p.root(), "aux");
@@ -3220,6 +3222,100 @@ echo "requester=${CARGO_FORK_GC_PIN_REQUESTER-unset}"
                     built.exit
                 );
                 observer(&built.pin(), false);
+            }
+        }
+
+        const INTERRUPTS: [libc::c_int; 4] =
+            [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM];
+
+        /// The holder in the process group `group`.
+        fn holder_in(group: u32) -> u32 {
+            let holders: Vec<u32> = fs::read_dir("/proc")
+                .unwrap()
+                .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+                .filter(|pid| {
+                    let read = |file| fs::read(format!("/proc/{pid}/{file}")).unwrap_or_default();
+                    let stat = String::from_utf8_lossy(&read("stat")).into_owned();
+                    // `pgrp` is field 5, the third after the process name.
+                    let pgrp = stat
+                        .rsplit_once(')')
+                        .and_then(|(_, fields)| fields.split_ascii_whitespace().nth(2));
+                    pgrp == Some(&group.to_string())
+                        && read("cmdline")
+                            .split(|&byte| byte == 0)
+                            .any(|arg| arg == b"__cargo-fork-gc-pin-holder")
+                })
+                .collect();
+            assert_eq!(holders.len(), 1, "{holders:?}");
+            holders[0]
+        }
+
+        /// Whether `signal` is discarded when sent to `pid`.
+        fn ignores(pid: u32, signal: libc::c_int) -> bool {
+            let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+            let mask = status
+                .lines()
+                .find_map(|line| line.strip_prefix("SigIgn:"))
+                .unwrap();
+            u64::from_str_radix(mask.trim(), 16).unwrap() & (1 << (signal - 1)) != 0
+        }
+
+        #[cargo_test]
+        fn an_interrupt_of_the_group_does_not_release_the_pins() {
+            let mut pins = Pins::new(true);
+            // Stands in for a nextest that handles the interrupt and goes on.
+            let mut owner = Owner(
+                Command::new("sh")
+                    .args(["-c", "trap '' HUP INT QUIT TERM; echo ready; exec cat"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .process_group(0)
+                    .spawn()
+                    .unwrap(),
+            );
+            let group = owner.0.id();
+            let mut ready = String::new();
+            BufReader::new(owner.0.stdout.take().unwrap())
+                .read_line(&mut ready)
+                .unwrap();
+            assert_eq!(ready, "ready\n");
+            let mut command = pins.no_run(&pins.p.root(), "aux");
+            hand_over(&mut command, &owner.identity());
+            // Cargo, and with it the holder, joins the owner's group, with the
+            // default actions whatever this test process inherited.
+            // SAFETY: only async-signal-safe system calls.
+            unsafe {
+                command.pre_exec(move || {
+                    for signal in INTERRUPTS {
+                        libc::signal(signal, libc::SIG_DFL);
+                    }
+                    match libc::setpgid(0, group as libc::pid_t) {
+                        0 => Ok(()),
+                        _ => Err(std::io::Error::last_os_error()),
+                    }
+                });
+            }
+            let build = pins.controller.spawn(command);
+            let pid = build.pid;
+            let exit = watched(group, || build.wait(&mut pins.controller));
+            let built = built(pid, exit);
+            // `<build-dir>/debug/build/<pkg>/<hash>/out/<exe>`
+            let root = built.exe.ancestors().nth(6).unwrap();
+            let locks = [built.pin(), root.join(".cargo-project-gc-lock")];
+            let holder = holder_in(group);
+            for signal in INTERRUPTS {
+                assert_eq!(unsafe { libc::kill(-(group as libc::pid_t), signal) }, 0);
+                // A holder that the signal ends could keep its locks for an
+                // instant longer. An ignored signal is discarded by `kill`.
+                assert!(ignores(holder, signal), "signal {signal}");
+                for lock in &locks {
+                    observer(lock, true);
+                }
+            }
+            assert!(owner.0.try_wait().unwrap().is_none());
+            owner.exit();
+            for lock in &locks {
+                released(lock, group);
             }
         }
 

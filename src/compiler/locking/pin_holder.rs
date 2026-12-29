@@ -287,6 +287,15 @@ mod linux {
         unsafe {
             holder.pre_exec(move || {
                 let injected = || Err(io::Error::from_raw_os_error(libc::EPERM));
+                // The holder stays in Cargo's process group, so that killing
+                // the job ends it. An interrupt of that group must not: the
+                // owner may handle it and go on using the units. Ignored
+                // signals stay ignored across `exec`.
+                for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM] {
+                    if libc::signal(signal, libc::SIG_IGN) == libc::SIG_ERR {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
                 if fail_close_range {
                     return injected();
                 }
