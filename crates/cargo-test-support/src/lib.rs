@@ -1471,6 +1471,9 @@ pub trait TestEnvCommandExt: Sized {
             .env_remove("CI")
             .env_remove("__CARGO_DEFAULT_LIB_METADATA")
             .env_remove("ALL_PROXY")
+            // Set by an outer `cargo nextest` running this test suite.
+            .env_remove("CARGO_FORK_GC_PIN_OWNER")
+            .env_remove("CARGO_FORK_GC_PIN_REQUESTER")
             .env_remove("EMAIL")
             .env_remove("GIT_AUTHOR_EMAIL")
             .env_remove("GIT_AUTHOR_NAME")

@@ -50,6 +50,14 @@ impl FileLock {
         self.f.as_ref().unwrap()
     }
 
+    /// Gives up the handle without unlocking: the lock is then held until
+    /// every descriptor of this open file description is closed, including
+    /// those another process inherited.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn into_file_keeping_lock(mut self) -> File {
+        self.f.take().unwrap()
+    }
+
     /// Returns the underlying path that this lock points to.
     ///
     /// Note that special care must be taken to ensure that the path is not

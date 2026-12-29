@@ -15,6 +15,10 @@
 //! so a gate holder never finds `.lock` held by GC. Without the marker there
 //! are no pins and every package GC lock is held until the build is done.
 //!
+//! On Linux the pins of a `cargo test --no-run` started by `cargo nextest`
+//! outlive it: a holder process keeps them, and the project guards, until the
+//! run is over (see [`pin_holder`]).
+//!
 //! [`Compilation`]: crate::compiler::Compilation
 
 use crate::compiler::fingerprint::PreparedFreshnessProbe;
@@ -37,8 +41,11 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use tracing::debug;
 
+mod pin_holder;
 mod project_gc;
 mod test_hook;
+pub(super) use pin_holder::{hand_over, project_guards};
+pub use pin_holder::{nextest_gc_pin_env, run_gc_pin_holder_if_requested};
 pub(super) use project_gc::{lock_project, try_lock_project};
 pub(in crate::compiler) use test_hook::TestHook;
 

@@ -105,6 +105,19 @@ jobs:
           cargo test --locked -p cargo --test testsuite -- --exact \
             clean::package_cleans_all_the_things \
             clean_legacy_layout::package_cleans_all_the_things
+      # They run a real cargo-nextest, so they are ignored everywhere else.
+      # The GC pin holder depends on how nextest starts Cargo.
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908  # v2.91.12
+        with:
+          tool: cargo-nextest@0.9.143
+      - name: GC pins while cargo nextest runs
+        run: |
+          cargo test --locked -p cargo --test testsuite -- --ignored --exact \
+            unit_lock_protocol::nextest_pins::linux::nextest_run_keeps_its_test_binaries_from_gc \
+            unit_lock_protocol::nextest_pins::linux::nextest_list_then_exec_run_keeps_its_test_binaries_from_gc \
+            | tee nextest-pins.log
+          # An exact name that no longer exists selects nothing and passes.
+          grep -F 'test result: ok. 2 passed' nextest-pins.log
 
   # The same focused tests on macOS (macos-15, arm64), with the upstream cargo
   # that rustup installs as the driver. Informational for now: a failure is

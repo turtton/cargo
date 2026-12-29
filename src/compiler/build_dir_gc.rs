@@ -86,9 +86,10 @@
 //!
 //! While a build holds a package's GC lock, no unit of that package is
 //! removed. In early-release mode (see [`super::locking`]) a build instead
-//! pins the units it uses until its command ends, tests included, so the
-//! other units of the package can be collected meanwhile. Without that mode
-//! nothing protects the units a command runs after its build has finished.
+//! pins the units it uses until its command ends, tests included (on Linux
+//! also until a `cargo nextest` that ran it ends), so the other units of the
+//! package can be collected meanwhile. Without that mode nothing protects the
+//! units a command runs after its build has finished.
 //!
 //! Before a build, [`preflight`] warns, or refuses to start it, when the disk
 //! of the build-dir is short of `build.gc.min-free`. It removes nothing.

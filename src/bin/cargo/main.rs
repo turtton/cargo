@@ -26,6 +26,7 @@ mod commands;
 use crate::command_prelude::*;
 
 fn main() {
+    cargo::compiler::run_gc_pin_holder_if_requested();
     let _guard = setup_logger();
     raise_fd_limit();
     if !cargo::workspace::features::is_fork_defaults_opt_out() {
@@ -312,11 +313,18 @@ fn execute_external_subcommand(gctx: &GlobalContext, cmd: &str, args: &[&OsStr])
         return Err(CliError::new(err, 101));
     }
 
-    execute_subcommand(gctx, Some(&command), args)
+    // Its build (`cargo test --no-run`) then keeps the units it pinned until
+    // the tests have run.
+    let env = if cmd == "nextest" {
+        cargo::compiler::nextest_gc_pin_env(gctx)
+    } else {
+        Vec::new()
+    };
+    execute_subcommand(gctx, Some(&command), args, &env)
 }
 
 fn execute_internal_subcommand(gctx: &GlobalContext, args: &[&OsStr]) -> CliResult {
-    execute_subcommand(gctx, None, args)
+    execute_subcommand(gctx, None, args, &[])
 }
 
 // This function is used to execute a subcommand. It is used to execute both
@@ -326,6 +334,7 @@ fn execute_subcommand(
     gctx: &GlobalContext,
     cmd_path: Option<&PathBuf>,
     args: &[&OsStr],
+    env: &[(&str, String)],
 ) -> CliResult {
     let cargo_exe = gctx.cargo_exe()?;
     let mut cmd = match cmd_path {
@@ -333,6 +342,9 @@ fn execute_subcommand(
         None => ProcessBuilder::new(&cargo_exe),
     };
     cmd.env(cargo::CARGO_ENV, cargo_exe).args(args);
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
     if let Some(client) = gctx.jobserver_from_env() {
         cmd.inherit_jobserver(client);
     }
