@@ -333,6 +333,12 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         }
         // Tests and doctests use these units after this build is over.
         self.compilation._gc_pins = self.lock_manager.take_pins();
+        // The layouts, and their project guards, end with this function.
+        self.compilation._gc_project_guards = super::locking::project_guards(
+            self.bcx.gctx,
+            &self.compilation._gc_pins,
+            self.files.as_ref().unwrap().layouts(),
+        );
         Ok(self.compilation)
     }
 

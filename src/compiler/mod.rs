@@ -119,6 +119,9 @@ pub use self::custom_build::LinkArgTarget;
 pub use self::custom_build::{BuildOutput, BuildScriptOutputs, BuildScripts, LibraryPath};
 pub use self::fingerprint::RustdocFingerprint;
 pub use self::job_queue::Freshness;
+// For the `cargo` binary only; not part of the library's interface.
+#[doc(hidden)]
+pub use self::locking::{nextest_gc_pin_env, run_gc_pin_holder_if_requested};
 pub use self::lto::Lto;
 pub use crate::compiler::unit::Unit;
 pub use crate::compiler::unit::UnitIndex;

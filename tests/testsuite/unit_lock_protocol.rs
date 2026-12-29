@@ -2679,3 +2679,818 @@ fn pipelined_dependent_is_verified_while_the_dependency_rlib_is_missing() {
     assert_eq!(phase, "SharedValidated", "{exit:?}");
     success(exit);
 }
+
+/// `cargo nextest` runs the tests of a `cargo test --no-run` that has already
+/// exited, so that build hands its unit pins to a holder process, which keeps
+/// them while an owner process lives. Where the test process starts Cargo
+/// itself, it is the requester.
+mod nextest_pins {
+    use super::*;
+    use crate::utils::cargo_exe;
+
+    const OWNER: &str = "CARGO_FORK_GC_PIN_OWNER";
+    const REQUESTER: &str = "CARGO_FORK_GC_PIN_REQUESTER";
+
+    // Off Linux only the build and its pins are looked at.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    struct Pins {
+        controller: Controller,
+        p: Project,
+        wt: PathBuf,
+        gc: PathBuf,
+        home: PathBuf,
+    }
+
+    /// The test binary of one `test --no-run`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    struct Built {
+        pid: u32,
+        exit: Exit,
+        exe: PathBuf,
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    impl Built {
+        // `<build-dir>/debug/build/<pkg>/<hash>/out/<exe>`
+        fn unit(&self) -> &Path {
+            self.exe.parent().unwrap().parent().unwrap()
+        }
+
+        fn package(&self) -> &Path {
+            self.unit().parent().unwrap()
+        }
+
+        fn pin(&self) -> PathBuf {
+            self.unit().join(".cargo-gc-pin.lock")
+        }
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    impl Pins {
+        fn new(early_release: bool) -> Self {
+            let (p, wt, gc) = abba_fixture();
+            let controller = Controller::new();
+            let home = controller.dir.path().join("home");
+            if early_release {
+                enable_early_release(&home);
+            }
+            Self {
+                controller,
+                p,
+                wt,
+                gc,
+                home,
+            }
+        }
+
+        fn command(&self, cwd: &Path, args: &str) -> Command {
+            let mut command = fork_command(&self.p, cwd, &self.home, args, "A");
+            command.env("CARGO_BUILD_GC_FREQUENCY", "never");
+            command
+        }
+
+        fn no_run(&self, cwd: &Path, package: &str) -> Command {
+            let args = format!("test -p {package} --no-run --message-format=json -j2");
+            self.command(cwd, &args)
+        }
+
+        fn build(&mut self, command: Command) -> Built {
+            let build = self.controller.spawn(command);
+            let pid = build.pid;
+            let exit = build.wait(&mut self.controller);
+            built(pid, exit)
+        }
+
+        fn collect(&mut self, package: &Path) {
+            collect_everything(&mut self.controller, &self.p, &self.gc, &self.home, package);
+        }
+    }
+
+    fn built(pid: u32, exit: Exit) -> Built {
+        success(exit.clone());
+        let exe = exit
+            .stdout
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find_map(|message| message["executable"].as_str().map(PathBuf::from))
+            .unwrap_or_else(|| panic!("no test executable: {exit:?}"));
+        Built { pid, exit, exe }
+    }
+
+    /// Stands in for `cargo-nextest`: prints what an outer `cargo` gave it.
+    fn fake_subcommands(dir: &Path) {
+        for name in ["cargo-nextest", "cargo-other"] {
+            let path = dir.join(name);
+            fs::write(
+                &path,
+                r#"#!/bin/sh
+start=
+if [ -r "/proc/$$/stat" ]; then
+    stat=$(cat "/proc/$$/stat")
+    set -- ${stat##*") "}
+    start=${20}
+fi
+echo "self=$$:$start"
+echo "owner=${CARGO_FORK_GC_PIN_OWNER-unset}"
+echo "requester=${CARGO_FORK_GC_PIN_REQUESTER-unset}"
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the PATH the test itself was given"
+    )]
+    fn test_path() -> std::ffi::OsString {
+        std::env::var_os("PATH").unwrap()
+    }
+
+    /// Runs `cargo <name>` against the fake subcommands and returns what the
+    /// subcommand saw as `(self, owner, requester)`.
+    fn outer_env(
+        pins: &Pins,
+        name: &str,
+        opt_out: Option<&str>,
+        hint: Option<&str>,
+        requester: Option<&str>,
+    ) -> (String, String, String) {
+        let bin = pins.controller.dir.path().join("fake-bin");
+        fs::create_dir_all(&bin).unwrap();
+        fake_subcommands(&bin);
+        let mut command = pins.command(&pins.p.root(), name);
+        let given = test_path();
+        let path = std::iter::once(bin).chain(std::env::split_paths(&given));
+        command.env("PATH", std::env::join_paths(path).unwrap());
+        if let Some(value) = opt_out {
+            command.env("__CARGO_FORK_DEFAULTS_OPT_OUT", value);
+        }
+        if let Some(value) = hint {
+            command.env(OWNER, value);
+        }
+        if let Some(value) = requester {
+            command.env(REQUESTER, value);
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let value = |key: &str| {
+            stdout
+                .lines()
+                .find_map(|line| line.strip_prefix(key))
+                .unwrap_or_else(|| panic!("no {key} in {stdout:?}"))
+                .to_owned()
+        };
+        (value("self="), value("owner="), value("requester="))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[cargo_test]
+    fn pins_are_not_handed_over_off_linux() {
+        let mut pins = Pins::new(true);
+        let mut command = pins.no_run(&pins.p.root(), "aux");
+        let claimed = format!("{}:0", std::process::id());
+        command.env(OWNER, &claimed).env(REQUESTER, &claimed);
+        let built = pins.build(command);
+        observer(&built.pin(), false);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[cargo_test]
+    fn nextest_environment_is_left_alone_off_linux() {
+        let pins = Pins::new(true);
+        let hint = std::process::id().to_string();
+        let (_, owner, requester) = outer_env(&pins, "nextest", None, Some(&hint), None);
+        assert_eq!((owner.as_str(), requester.as_str()), (&*hint, "unset"));
+    }
+
+    #[cfg(target_os = "linux")]
+    mod linux {
+        use super::*;
+        use std::io::Read;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::process::Child;
+
+        /// Where the descriptor the holder must not keep is put in Cargo.
+        const LEAKED_FD: i32 = 200;
+
+        /// `<pid>:<starttime>` of a process, zombies included.
+        fn identity(pid: u32) -> String {
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+            let fields = stat.rsplit_once(')').unwrap().1;
+            let start = fields.split_ascii_whitespace().nth(19).unwrap();
+            format!("{pid}:{start}")
+        }
+
+        fn this_process() -> String {
+            identity(std::process::id())
+        }
+
+        /// The same process id with another start time: a reused pid.
+        fn stale(identity: &str) -> String {
+            let (pid, start) = identity.split_once(':').unwrap();
+            format!("{pid}:{}", start.parse::<u64>().unwrap() + 1)
+        }
+
+        /// Stands in for the nextest whose lifetime the pins follow.
+        struct Owner(Child);
+
+        impl Owner {
+            fn new() -> Self {
+                Self(
+                    Command::new("cat")
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::null())
+                        .spawn()
+                        .unwrap(),
+                )
+            }
+
+            fn identity(&self) -> String {
+                identity(self.0.id())
+            }
+
+            fn exit(mut self) {
+                drop(self.0.stdin.take());
+                assert!(self.0.wait().unwrap().success());
+            }
+        }
+
+        impl Drop for Owner {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        /// Runs a wait that only a bug can leave stuck. After the time limit of
+        /// the build watchdog, kills the process group `group`, holder
+        /// included, and fails.
+        fn watched<T>(group: u32, wait: impl FnOnce() -> T) -> T {
+            let (done, cleanup) = mpsc::channel::<()>();
+            let watchdog = thread::spawn(move || {
+                let stuck = cleanup.recv_timeout(Duration::from_secs(180))
+                    == Err(mpsc::RecvTimeoutError::Timeout);
+                if stuck {
+                    kill_group(group);
+                }
+                stuck
+            });
+            let value = wait();
+            drop(done);
+            assert!(!watchdog.join().unwrap(), "only the watchdog ended a wait");
+            value
+        }
+
+        /// Waits until no open file description holds the lock.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "observes OS locks independently of Cargo guards"
+        )]
+        fn released(path: &Path, group: u32) {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap();
+            watched(group, || file.lock().unwrap());
+        }
+
+        /// The same program, arguments, environment and directory as `template`,
+        /// started through `program`.
+        fn wrapped(template: &Command, program: impl AsRef<std::ffi::OsStr>) -> Command {
+            let mut command = Command::new(program);
+            for (key, value) in template.get_envs() {
+                match value {
+                    Some(value) => command.env(key, value),
+                    None => command.env_remove(key),
+                };
+            }
+            command.current_dir(template.get_current_dir().unwrap());
+            command
+        }
+
+        fn hand_over(command: &mut Command, owner: &str) {
+            command.env(OWNER, owner).env(REQUESTER, this_process());
+        }
+
+        /// Gives Cargo a descriptor without `CLOEXEC` and returns the other end
+        /// of its pipe. Only that child gets it, not those of other tests.
+        fn leak_into(command: &mut Command) -> (File, OwnedFd) {
+            let mut fds = [0; 2];
+            assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+            let (read, write) =
+                unsafe { (File::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+            let raw = write.as_raw_fd();
+            // SAFETY: `dup2` is async-signal-safe; its copy has no `CLOEXEC`.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::dup2(raw, LEAKED_FD) == LEAKED_FD {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::last_os_error())
+                    }
+                });
+            }
+            (read, write)
+        }
+
+        /// Builds with a leaked pipe and returns once every holder of its
+        /// write end is gone.
+        fn build_and_drain(pins: &mut Pins, mut command: Command) -> Built {
+            let (mut read, write) = leak_into(&mut command);
+            let build = pins.controller.spawn(command);
+            drop(write);
+            let pid = build.pid;
+            let exit = build.wait(&mut pins.controller);
+            let mut leaked = Vec::new();
+            watched(pid, || read.read_to_end(&mut leaked).unwrap());
+            built(pid, exit)
+        }
+
+        #[cargo_test]
+        fn units_stay_pinned_until_the_owner_exits() {
+            let mut pins = Pins::new(true);
+            let owner = Owner::new();
+            let mut command = pins.no_run(&pins.p.root(), "aux");
+            hand_over(&mut command, &owner.identity());
+            let built = pins.build(command);
+            observer(&built.pin(), true);
+            // Only the pins are handed over, not the other locks of the build.
+            observer(&pins.p.root().join("target/debug/.cargo-lock"), false);
+            pins.collect(built.package());
+            assert!(built.exe.is_file());
+            observer(&built.pin(), true);
+            owner.exit();
+            released(&built.pin(), built.pid);
+            pins.collect(built.package());
+            assert!(!built.unit().exists());
+        }
+
+        #[cargo_test]
+        fn a_killed_owner_releases_the_pins() {
+            let mut pins = Pins::new(true);
+            let mut owner = Owner::new();
+            let mut command = pins.no_run(&pins.p.root(), "aux");
+            hand_over(&mut command, &owner.identity());
+            let built = pins.build(command);
+            observer(&built.pin(), true);
+            owner.0.kill().unwrap();
+            released(&built.pin(), built.pid);
+        }
+
+        #[cargo_test]
+        fn pins_end_with_the_build_without_a_request() {
+            let mut pins = Pins::new(true);
+            let command = pins.no_run(&pins.p.root(), "aux");
+            let built = pins.build(command);
+            observer(&built.pin(), false);
+        }
+
+        #[cargo_test]
+        fn a_request_changes_nothing_without_early_release() {
+            let mut pins = Pins::new(false);
+            let owner = Owner::new();
+            let mut command = pins.no_run(&pins.p.root(), "aux");
+            hand_over(&mut command, &owner.identity());
+            let built = pins.build(command);
+            assert!(!built.pin().exists());
+            pins.collect(built.package());
+            assert!(!built.unit().exists());
+        }
+
+        #[cargo_test]
+        fn a_zombie_owner_holds_nothing() {
+            let mut pins = Pins::new(true);
+            let mut owner = Command::new("cat").stdin(Stdio::null()).spawn().unwrap();
+            // Observes the exit and leaves the process unreaped.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let waited = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    owner.id(),
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            assert_eq!(waited, 0, "{}", std::io::Error::last_os_error());
+            let mut command = pins.no_run(&pins.p.root(), "aux");
+            hand_over(&mut command, &identity(owner.id()));
+            let built = pins.build(command);
+            released(&built.pin(), built.pid);
+            owner.wait().unwrap();
+        }
+
+        #[cargo_test]
+        fn an_unrelated_requester_is_not_served() {
+            let mut pins = Pins::new(true);
+            let owner = Owner::new();
+            let unrelated = Owner::new();
+            let mut command = pins.no_run(&pins.p.root(), "aux");
+            command
+                .env(OWNER, owner.identity())
+                .env(REQUESTER, unrelated.identity());
+            let built = pins.build(command);
+            observer(&built.pin(), false);
+        }
+
+        #[cargo_test]
+        fn stale_identities_are_not_served() {
+            let mut pins = Pins::new(true);
+            let owner = Owner::new();
+            for (owner, requester) in [
+                (owner.identity(), stale(&this_process())),
+                (stale(&owner.identity()), this_process()),
+            ] {
+                let mut command = pins.no_run(&pins.p.root(), "aux");
+                command.env(OWNER, &owner).env(REQUESTER, &requester);
+                let built = pins.build(command);
+                observer(&built.pin(), false);
+            }
+        }
+
+        #[cargo_test]
+        fn a_nested_build_is_not_served() {
+            let mut pins = Pins::new(true);
+            let owner = Owner::new();
+            let template = pins.no_run(&pins.p.root(), "aux");
+            // A shell between the requester and Cargo; `exit` keeps it from
+            // replacing itself with Cargo.
+            let mut command = wrapped(&template, "sh");
+            command
+                .args(["-c", r#""$0" "$@"; exit $?"#])
+                .arg(template.get_program())
+                .args(template.get_args());
+            hand_over(&mut command, &owner.identity());
+            let built = pins.build(command);
+            observer(&built.pin(), false);
+        }
+
+        #[cargo_test]
+        fn concurrent_builds_are_released_independently() {
+            let mut pins = Pins::new(true);
+            let owner_a = Owner::new();
+            let owner_b = Owner::new();
+            let mut a = pins.no_run(&pins.p.root(), "a");
+            hand_over(&mut a, &owner_a.identity());
+            let mut b = pins.no_run(&pins.wt, "b");
+            hand_over(&mut b, &owner_b.identity());
+            let a = pins.controller.spawn(a);
+            let b = pins.controller.spawn(b);
+            let (a_pid, b_pid) = (a.pid, b.pid);
+            let a = built(a_pid, a.wait(&mut pins.controller));
+            let b = built(b_pid, b.wait(&mut pins.controller));
+            observer(&a.pin(), true);
+            observer(&b.pin(), true);
+            owner_a.exit();
+            released(&a.pin(), a.pid);
+            observer(&b.pin(), true);
+            owner_b.exit();
+            released(&b.pin(), b.pid);
+        }
+
+        #[cargo_test]
+        fn an_idle_project_is_not_removed_while_its_tests_run() {
+            let mut controller = Controller::new();
+            let (victim, collector, home, root) = idle_project_fixture(&mut controller);
+            enable_early_release(&home);
+            let owner = Owner::new();
+            let args = "test --lib --no-run --message-format=json";
+            let mut command = fork_command(&victim, &victim.root(), &home, args, "A");
+            // Leaves the project's last use as old as the fixture made it.
+            command.env("CARGO_BUILD_GC_ENABLED", "false");
+            hand_over(&mut command, &owner.identity());
+            let build = controller.spawn(command);
+            let pid = build.pid;
+            let built = built(pid, build.wait(&mut controller));
+            assert!(built.exe.starts_with(&root), "{:?}", built.exit);
+            let project = root.join(".cargo-project-gc-lock");
+            observer(&project, true);
+            success(
+                controller
+                    .spawn(gc_command(&collector, &home))
+                    .wait(&mut controller),
+            );
+            assert!(built.exe.is_file(), "GC removed a project in use");
+            owner.exit();
+            released(&project, pid);
+            released(&built.pin(), pid);
+            success(
+                controller
+                    .spawn(gc_command(&collector, &home))
+                    .wait(&mut controller),
+            );
+            assert!(!root.exists());
+        }
+
+        #[cargo_test]
+        fn the_holder_keeps_no_other_descriptor() {
+            let mut pins = Pins::new(true);
+            let owner = Owner::new();
+            let mut command = pins.no_run(&pins.p.root(), "aux");
+            hand_over(&mut command, &owner.identity());
+            let built = build_and_drain(&mut pins, command);
+            // The pipe closed although the holder is still there.
+            observer(&built.pin(), true);
+        }
+
+        #[cargo_test]
+        fn a_holder_that_cannot_limit_its_descriptors_is_not_started() {
+            let mut pins = Pins::new(true);
+            let owner = Owner::new();
+            let mut command = pins.no_run(&pins.p.root(), "aux");
+            hand_over(&mut command, &owner.identity());
+            let expected = pins.build(command).exit.status.code();
+            owner.exit();
+            for stage in ["close_range", "fcntl"] {
+                let owner = Owner::new();
+                let mut command = pins.no_run(&pins.p.root(), "aux");
+                hand_over(&mut command, &owner.identity());
+                command.env("__CARGO_TEST_PIN_HOLDER_FAIL", stage);
+                let built = build_and_drain(&mut pins, command);
+                assert_eq!(built.exit.status.code(), expected, "{:?}", built.exit);
+                assert!(
+                    built
+                        .exit
+                        .stderr
+                        .contains("warning: failed to keep the build units protected from GC"),
+                    "{stage}: {:?}",
+                    built.exit
+                );
+                observer(&built.pin(), false);
+            }
+        }
+
+        #[cargo_test]
+        fn outer_cargo_tells_only_nextest_whom_to_follow() {
+            let pins = Pins::new(true);
+            let parent = std::process::id().to_string();
+            let unrelated = Owner::new();
+            let unrelated_pid = unrelated.0.id().to_string();
+            for opt_out in [None, Some("0")] {
+                for (hint, follows_parent) in [
+                    (None, false),
+                    (Some(parent.as_str()), true),
+                    (Some(unrelated_pid.as_str()), false),
+                ] {
+                    let (own, owner, requester) =
+                        outer_env(&pins, "nextest", opt_out, hint, Some("stale"));
+                    let expected = if follows_parent {
+                        this_process()
+                    } else {
+                        own.clone()
+                    };
+                    assert_eq!((owner, requester), (expected, own), "{opt_out:?} {hint:?}");
+                }
+            }
+            let hint = Some(parent.as_str());
+            let (_, owner, requester) = outer_env(&pins, "nextest", Some("1"), hint, None);
+            assert_eq!((owner.as_str(), requester.as_str()), (&*parent, "unset"));
+            let (_, owner, requester) = outer_env(&pins, "other", None, hint, None);
+            assert_eq!((owner.as_str(), requester.as_str()), (&*parent, "unset"));
+        }
+
+        #[cargo_test]
+        fn outer_cargo_leaves_the_environment_without_early_release() {
+            let pins = Pins::new(false);
+            let hint = std::process::id().to_string();
+            let (_, owner, requester) = outer_env(&pins, "nextest", None, Some(&hint), None);
+            assert_eq!((owner.as_str(), requester.as_str()), (&*hint, "unset"));
+            let (_, owner, requester) = outer_env(&pins, "nextest", None, None, None);
+            assert_eq!((owner.as_str(), requester.as_str()), ("unset", "unset"));
+        }
+
+        // The tests below need a real `cargo-nextest` on `PATH`.
+
+        const SOCKET: &str = "__PIN_TEST_SOCKET";
+
+        /// `aux` gets a test that waits for a collection and, in a second test
+        /// binary, one that nextest has yet to start by then.
+        fn add_nextest_tests(p: &Project) {
+            p.change_file(
+                "aux/src/lib.rs",
+                r##"
+                pub fn value() -> &'static str { "aux" }
+
+                #[test]
+                fn waits_for_the_collector() {
+                    use std::io::{BufRead, Write};
+                    unsafe extern "C" { fn getppid() -> i32; }
+                    let path = std::env::var_os("__PIN_TEST_SOCKET").unwrap();
+                    let mut socket = std::os::unix::net::UnixStream::connect(path).unwrap();
+                    let runner = unsafe { getppid() };
+                    writeln!(socket, r#"{{"pid":{runner},"phase":"TestRunning","package":"aux","mode":"test","target":"aux","lock":""}}"#).unwrap();
+                    std::io::BufReader::new(socket).read_line(&mut String::new()).unwrap();
+                }
+                "##,
+            );
+            fs::create_dir_all(p.root().join("aux/tests")).unwrap();
+            fs::write(
+                p.root().join("aux/tests/t.rs"),
+                "#[test] fn links() { assert_eq!(aux::value(), \"aux\"); }",
+            )
+            .unwrap();
+        }
+
+        fn nextest_exe() -> PathBuf {
+            std::env::split_paths(&test_path())
+                .map(|dir| dir.join("cargo-nextest"))
+                .find(|path| path.is_file())
+                .expect("these tests need cargo-nextest on PATH")
+        }
+
+        /// The units of `aux` in the build-dir of `home`.
+        fn aux_units(home: &Path) -> Vec<PathBuf> {
+            let package = fs::read_dir(home.join("targets"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path().join("debug/build/aux"))
+                .find(|path| path.is_dir())
+                .unwrap();
+            fs::read_dir(package)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.is_dir())
+                .collect()
+        }
+
+        fn pinned(units: &[PathBuf]) -> Vec<PathBuf> {
+            let pins: Vec<_> = units
+                .iter()
+                .map(|unit| unit.join(".cargo-gc-pin.lock"))
+                .filter(|pin| pin.is_file())
+                .collect();
+            assert!(!pins.is_empty(), "{units:?}");
+            pins
+        }
+
+        #[cargo_test]
+        #[ignore = "needs cargo-nextest; CI runs it with --ignored"]
+        fn nextest_run_keeps_its_test_binaries_from_gc() {
+            let mut pins = Pins::new(true);
+            add_nextest_tests(&pins.p);
+            let nextest = nextest_exe();
+            for (early_release, through_cargo) in [(true, true), (false, true), (true, false)] {
+                pins.home = pins
+                    .controller
+                    .dir
+                    .path()
+                    .join(format!("home-{early_release}-{through_cargo}"));
+                if early_release {
+                    enable_early_release(&pins.home);
+                }
+                let args = "nextest run -p aux --test-threads=1";
+                let template = pins.command(&pins.p.root(), args);
+                let mut command = if through_cargo {
+                    pins.command(&pins.p.root(), args)
+                } else {
+                    let mut command = wrapped(&template, &nextest);
+                    command.args(template.get_args()).env("CARGO", cargo_exe());
+                    command
+                };
+                command.env(SOCKET, pins.controller.dir.path().join("events"));
+                let run = pins.controller.spawn(command);
+                let running = pins.controller.until(run.pid, "TestRunning", "aux", "test");
+                let units = aux_units(&pins.home);
+                let protected = early_release && through_cargo;
+                if protected {
+                    for pin in pinned(&units) {
+                        observer(&pin, true);
+                    }
+                }
+                pins.collect(units[0].parent().unwrap());
+                let kept = units.iter().all(|unit| unit.is_dir());
+                running.resume(0);
+                let exit = run.wait(&mut pins.controller);
+                assert_eq!(kept, protected, "{exit:?}");
+                if protected {
+                    success(exit.clone());
+                    assert!(exit.stderr.contains("2 tests run: 2 passed"), "{exit:?}");
+                } else {
+                    assert!(!exit.status.success(), "{exit:?}");
+                    assert!(exit.stderr.contains("failed to exec"), "{exit:?}");
+                }
+            }
+        }
+
+        /// A script that lists, then `exec`s the run with that metadata, and
+        /// names itself as the process to follow.
+        const LIST_THEN_EXEC: &str = r#"
+set -e
+(
+    pin_owner=$BASHPID
+    "$1" metadata --format-version 1 >"$2/cargo.json"
+    CARGO_FORK_GC_PIN_OWNER=$pin_owner "$1" nextest list -p aux \
+        --list-type binaries-only --message-format json >"$2/binaries.json"
+    echo "$pin_owner"
+    read -r go
+    exec "$1" nextest run --cargo-metadata "$2/cargo.json" \
+        --binaries-metadata "$2/binaries.json" --test-threads=1
+)
+exit $?
+"#;
+
+        /// Kills the script's process group if the test fails.
+        struct Group(u32);
+
+        impl Drop for Group {
+            fn drop(&mut self) {
+                if thread::panicking() {
+                    kill_group(self.0);
+                }
+            }
+        }
+
+        /// Runs [`LIST_THEN_EXEC`], collects between its two steps, and kills
+        /// either the outer shell or its whole process group during the run.
+        fn list_then_exec(pins: &mut Pins, kill_whole_group: bool) {
+            let dir = tempfile::tempdir().unwrap();
+            let template = pins.command(&pins.p.root(), "nextest");
+            let mut command = wrapped(&template, "bash");
+            let stderr = dir.path().join("stderr");
+            command
+                .args(["-c", LIST_THEN_EXEC, "bash"])
+                .arg(cargo_exe())
+                .arg(dir.path())
+                .env(SOCKET, pins.controller.dir.path().join("events"))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(File::create(&stderr).unwrap())
+                .process_group(0);
+            let mut shell = command.spawn().unwrap();
+            let group = shell.id();
+            let _cleanup = Group(group);
+            let mut go = shell.stdin.take().unwrap();
+            let mut stdout = BufReader::new(shell.stdout.take().unwrap());
+            let mut line = String::new();
+            watched(group, || stdout.read_line(&mut line).unwrap());
+            let runner: u32 = line
+                .trim()
+                .parse()
+                .unwrap_or_else(|_| panic!("{}", fs::read_to_string(&stderr).unwrap()));
+            assert_ne!(runner, group);
+            // Reports an early failure to `until`, which would wait for ever.
+            let sender = pins.controller.tx.clone();
+            let log = stderr.clone();
+            let shell = thread::spawn(move || {
+                let status = shell.wait().unwrap();
+                let exit = Exit {
+                    status,
+                    stdout: String::new(),
+                    stderr: fs::read_to_string(log).unwrap(),
+                };
+                let _ = sender.send(Notice::Exit(runner, exit));
+            });
+
+            // Listed, not yet running: the build's Cargo has long exited.
+            let units = aux_units(&pins.home);
+            let held = pinned(&units);
+            for pin in &held {
+                observer(pin, true);
+            }
+            pins.collect(units[0].parent().unwrap());
+            assert!(units.iter().all(|unit| unit.is_dir()));
+            for pin in &held {
+                observer(pin, true);
+            }
+            writeln!(go, "go").unwrap();
+            // The process that was named is the one that runs the tests.
+            let running = watched(group, || {
+                pins.controller.until(runner, "TestRunning", "aux", "test")
+            });
+            if kill_whole_group {
+                kill_group(group);
+                shell.join().unwrap();
+                for pin in &held {
+                    released(pin, group);
+                }
+                // nextest put the test in its own group; let it finish.
+                drop(running);
+                pins.controller.exits.remove(&runner);
+                return;
+            }
+            assert_eq!(unsafe { libc::kill(group as i32, libc::SIGKILL) }, 0);
+            shell.join().unwrap();
+            for pin in &held {
+                observer(pin, true);
+            }
+            running.resume(0);
+            for pin in &held {
+                released(pin, group);
+            }
+            let log = fs::read_to_string(&stderr).unwrap();
+            assert!(log.contains("2 tests run: 2 passed"), "{log}");
+            pins.controller.exits.remove(&runner);
+        }
+
+        #[cargo_test]
+        #[ignore = "needs cargo-nextest; CI runs it with --ignored"]
+        fn nextest_list_then_exec_run_keeps_its_test_binaries_from_gc() {
+            let mut pins = Pins::new(true);
+            add_nextest_tests(&pins.p);
+            list_then_exec(&mut pins, false);
+            list_then_exec(&mut pins, true);
+        }
+    }
+}

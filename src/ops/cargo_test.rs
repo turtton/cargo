@@ -67,12 +67,14 @@ impl UnitTestError {
 /// On error, the returned [`CliError`] will have the appropriate process exit
 /// code that Cargo should use.
 pub fn run_tests(ws: &Workspace<'_>, options: &TestOptions, test_args: &[&str]) -> CliResult {
-    let compilation = compile_tests(ws, options)?;
+    let mut compilation = compile_tests(ws, options)?;
 
     if options.no_run {
         if !options.compile_opts.build_config.emit_json() {
             display_no_run_information(ws, test_args, &compilation, "unittests")?;
         }
+        // `cargo nextest` builds this way and runs the tests afterwards.
+        compilation.hand_over_gc_pins();
         return Ok(());
     }
     let mut errors = run_unit_tests(ws, options, test_args, &compilation, TestKind::Test)?;

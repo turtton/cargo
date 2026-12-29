@@ -288,6 +288,13 @@ impl Layout {
         })
     }
 
+    /// The files whose shared locks keep GC from removing the whole project,
+    /// for [`crate::compiler::locking`] to hand over.
+    #[cfg(target_os = "linux")]
+    pub(super) fn project_lock_files(&self) -> impl Iterator<Item = &std::fs::File> {
+        self._project_locks.iter().map(same_file::Handle::as_file)
+    }
+
     /// Makes sure all directories stored in the Layout exist on the filesystem.
     pub fn prepare(&mut self) -> CargoResult<()> {
         if let Some(ref mut artifact_dir) = self.artifact_dir {

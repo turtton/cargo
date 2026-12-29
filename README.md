@@ -278,13 +278,21 @@ directories (2.3 GB and 0.4 GB) plus the shared dependencies (2.2 GB).
   `~/.cargo/targets/.cargo-gc-early-release` present when Cargo starts, a build
   protects only the units it uses, lets the other units of those packages be
   collected, and keeps its own until the command ends, `cargo test` and
-  doctests included. **Create the file only when every Cargo that uses that
+  doctests included. On Linux the build that `cargo nextest` runs keeps its
+  units, and keeps its project build directory from being removed as idle,
+  until nextest ends. A script that runs `cargo nextest list` and then
+  `exec`s `cargo nextest run` with that metadata can name itself as the
+  process to follow by setting `CARGO_FORK_GC_PIN_OWNER=<its pid>` for the
+  `list` command only; do not `export` it, or the units of every build stay
+  pinned for as long as that shell lives. **Create the file only when every Cargo that uses that
   directory is 0.103.0-9-turtton.9 or later, and every build that started
   without the file has ended:** other Cargos ignore these protections and can
   lose units they are using. Likewise, delete it only after the builds that
-  started with it have ended. Still unprotected in this mode: tests run after Cargo has exited (for
-  example by `cargo nextest`), `cargo clean -p`, and the removal of a whole
-  idle project. A `Blocking waiting for writer` line may appear briefly while a
+  started with it have ended. Still unprotected in this mode: tests run after
+  Cargo has exited (other than by `cargo nextest` on Linux, as above; running
+  `cargo-nextest` directly, or giving `cargo nextest run` metadata that
+  another command built earlier, is not covered), `cargo clean -p`, and, once
+  Cargo and nextest have ended, the removal of a whole idle project. A `Blocking waiting for writer` line may appear briefly while a
   collection looks at a unit.
 - **It checks free space before a build.** When the disk of the build
   directory has less than `build.gc.min-free` available (5% of the disk, at

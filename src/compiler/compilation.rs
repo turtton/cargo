@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -146,6 +147,9 @@ pub struct Compilation<'gctx> {
     /// their outputs may still be run. Empty outside early-release mode (see
     /// [`crate::compiler::locking`]).
     pub(super) _gc_pins: Vec<FileLock>,
+    /// The project guards of the build's layouts, kept only when the pins may
+    /// be handed over to `cargo nextest`.
+    pub(super) _gc_project_guards: Option<Vec<File>>,
 }
 
 impl<'gctx> Compilation<'gctx> {
@@ -216,7 +220,18 @@ impl<'gctx> Compilation<'gctx> {
             linkers,
             lint_warning_count: 0,
             _gc_pins: Vec::new(),
+            _gc_project_guards: None,
         })
+    }
+
+    /// Keeps the units protected from `build.gc` after this process exits, if
+    /// the `cargo nextest` that started it asked for that.
+    pub(crate) fn hand_over_gc_pins(&mut self) {
+        crate::compiler::locking::hand_over(
+            self.gctx,
+            &mut self._gc_pins,
+            self._gc_project_guards.take(),
+        );
     }
 
     /// Returns a [`ProcessBuilder`] for running `rustc`.
