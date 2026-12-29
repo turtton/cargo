@@ -2686,6 +2686,7 @@ fn pipelined_dependent_is_verified_while_the_dependency_rlib_is_missing() {
 /// itself, it is the requester.
 mod nextest_pins {
     use super::*;
+    #[cfg(target_os = "linux")]
     use crate::utils::cargo_exe;
 
     const OWNER: &str = "CARGO_FORK_GC_PIN_OWNER";
